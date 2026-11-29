@@ -1,0 +1,53 @@
+name: 개선 의견
+description: 업종에서 빠진 동인, 필요한 시트·보고 양식, 실행 환경을 남겨 주세요.
+title: "[개선] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        코드와 절차는 공개되어 있습니다. 포크해서 직접 고치셔도 되고, 고친 위치를 여기 적어 주셔도 됩니다.
+        회사명, 거래처, 실적 숫자는 넣지 마십시오. 설치 실패에 대한 개별 지원은 하지 않습니다.
+
+  - type: textarea
+    id: industry
+    attributes:
+      label: 업종
+      description: 어떤 사업의 계획에 쓰는지. 회사명은 적지 마십시오.
+      placeholder: 예) 노선 운수, 장비 리스, 부품 제조
+    validations:
+      required: true
+
+  - type: textarea
+    id: missing-driver
+    attributes:
+      label: 빠진 동인
+      description: 장부나 계획에서는 움직이는데, 지금 추정 방식으로는 표현이 안 되는 것.
+      placeholder: 예) 매출과 따로 움직이는 보조금, 계약 갱신이 한 달에 몰리는 경우
+    validations:
+      required: false
+
+  - type: textarea
+    id: desired-output
+    attributes:
+      label: 바라는 시트·보고 양식
+      description: 결과 시트나 요약에 있으면 하는 표, 지표, 제출 양식.
+      placeholder: 예) 이사회용 한 장 요약, 대주단 제출용 월별 원리금
+    validations:
+      required: false
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: 환경
+      description: 재현이나 적용 범위에 필요한 만큼만.
+      placeholder: 예) Windows 11, Excel 2021, Python 3.12, Claude Code
+    validations:
+      required: false
+
+  - type: textarea
+    id: detail
+    attributes:
+      label: 내용
+      description: 지금 절차에서 어디가 막히는지, 어떤 결과면 충분한지.
+    validations:
+      required: true
