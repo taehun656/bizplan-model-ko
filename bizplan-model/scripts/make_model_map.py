@@ -208,12 +208,16 @@ def edges_for(nodes, formula_edges, formula_text_by_sheet):
             if pair not in seen and pair[0] != pair[1]:
                 seen.add(pair)
                 edges.append([pair[0], pair[1]])
+    # Parse every formula once. Checking each input box against the parsed
+    # references gives the same answer as calling ref_hits per formula and box.
+    refs_by_sheet = {sheet: formula_refs(formulas) for sheet, formulas in formula_text_by_sheet.items()}
     for node in nodes:
         if "boxes" not in node:
             continue
         for sheet, formulas in formula_text_by_sheet.items():
-            direct = any(ref_hits(text, source, box)
-                         for text in formulas for source, box in node["boxes"])
+            refs = refs_by_sheet[sheet]
+            direct = any(rect_hits(rect, box)
+                         for source, box in node["boxes"] for rect in refs.get(source, ()))
             if not direct and node["t"] in ACTIVITY_GROUPS:
                 local_boxes = [box for source, box in node["boxes"] if source == sheet]
                 direct = bool(local_boxes) and any(
@@ -236,6 +240,28 @@ def same_sheet_input(formula, boxes):
             if any(local_ref_hits(token.value, box) for box in boxes):
                 return True
     return False
+
+
+def formula_refs(formulas):
+    """Map each referenced sheet to the cell rectangles (top, left, bottom, right) the formulas name."""
+    refs = defaultdict(set)
+    for formula in formulas:
+        for ref in REF.finditer(formula):
+            target = (ref.group("quoted") or ref.group("bare") or "").replace("''", "'")
+            c1 = column_index_from_string(ref.group("c1").replace("$", ""))
+            r1 = int(ref.group("r1").replace("$", ""))
+            if ref.group("c2"):
+                c2 = column_index_from_string(ref.group("c2").replace("$", ""))
+                r2 = int(ref.group("r2").replace("$", ""))
+                refs[target].add((min(r1, r2), min(c1, c2), max(r1, r2), max(c1, c2)))
+            else:
+                refs[target].add((r1, c1, r1, c1))
+    return refs
+
+
+def rect_hits(rect, box):
+    """Same overlap test as ref_hits; a single cell is a one-cell rectangle."""
+    return not (rect[3] < box[1] or rect[1] > box[3] or rect[2] < box[0] or rect[0] > box[2])
 
 
 def ref_hits(formula, sheet, box):
@@ -303,8 +329,8 @@ def guess_rows(path, formula_edges):
     return [{"sheet": name, "role": role[name], "stage": stage[name], "description": "이름과 수식 방향으로 추정"} for name in names]
 
 
-def payload_for(path, guess):
-    meta = load_meta(path)
+def payload_for(path, guess, meta=None):
+    meta = meta if meta is not None else load_meta(path)
     scanned = scan_formulas(path)
     texts = formula_texts(path)
     if guess or not meta.get("present"):
@@ -357,7 +383,7 @@ def main():
     if not meta.get("present") and not args.guess:
         say("FAIL model info missing")
         return 2
-    built = payload_for(args.workbook, args.guess)
+    built = payload_for(args.workbook, args.guess, meta)
     if model_is_stale(meta, args.spec):
         built["subtitle"] = built.get("subtitle", "") + " · 낡은 모델"
         say("WARN stale model")

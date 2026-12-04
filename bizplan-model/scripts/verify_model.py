@@ -554,6 +554,42 @@ def local_ref_hits(formula, box):
     return False
 
 
+def reference_rectangles(owned):
+    """Return ({target sheet: rectangles}, {owner sheet: unqualified rectangles}) for formulas."""
+    from collections import defaultdict
+    from workbook_scan import REF
+    from openpyxl.utils import column_index_from_string
+
+    def rect(c1, r1, c2=None, r2=None):
+        if c2 is None:
+            return (r1, c1, r1, c1)
+        return (min(r1, r2), min(c1, c2), max(r1, r2), max(c1, c2))
+
+    qualified, local = defaultdict(set), defaultdict(set)
+    for owner, text in owned:
+        for ref in REF.finditer(text):
+            target = (ref.group("quoted") or ref.group("bare") or "").replace("''", "'")
+            c1 = column_index_from_string(ref.group("c1").replace("$", ""))
+            r1 = int(ref.group("r1").replace("$", ""))
+            if ref.group("c2"):
+                qualified[target].add(rect(c1, r1, column_index_from_string(ref.group("c2").replace("$", "")),
+                                           int(ref.group("r2").replace("$", ""))))
+            else:
+                qualified[target].add(rect(c1, r1))
+        for match in LOCAL_REF.finditer(text):
+            c1 = column_index_from_string(match.group(1))
+            r1 = int(match.group(2))
+            if match.group(3):
+                local[owner].add(rect(c1, r1, column_index_from_string(match.group(3)), int(match.group(4))))
+            else:
+                local[owner].add(rect(c1, r1))
+    return qualified, local
+
+
+def rectangle_overlaps(rect, box):
+    return not (rect[3] < box[1] or rect[1] > box[3] or rect[2] < box[0] or rect[0] > box[2])
+
+
 def input_warnings(path, meta, scan_edges):
     del scan_edges
     warnings = []
@@ -567,14 +603,16 @@ def input_warnings(path, meta, scan_edges):
                 if isinstance(text, str) and text.startswith("="):
                     owned.append((ws.title, text))
         blob = "\n".join(text for _owner, text in owned)
+        # Parse every formula once: sheet-qualified references by target sheet and
+        # unqualified references by the formula's own sheet. Testing an input box
+        # against these rectangles gives the same answer as sheet_ref_hits and
+        # local_ref_hits on each formula, without rescanning all formulas per input.
+        qualified, local = reference_rectangles(owned)
         for item in meta.get("inputs") or []:
             sheet = str(item.get("sheet"))
             box = parse_box(item.get("cell"))
-            hit = False
-            for owner, text in owned:
-                if sheet_ref_hits(text, sheet, box) or (owner == sheet and local_ref_hits(text, box)):
-                    hit = True
-                    break
+            hit = any(rectangle_overlaps(rect, box) for rect in qualified.get(sheet, ())) or \
+                any(rectangle_overlaps(rect, box) for rect in local.get(sheet, ()))
             if not hit:
                 for name in names_for_box(book, sheet, box):
                     if re.search(r"(?<![A-Za-z0-9_])" + re.escape(name) + r"(?![A-Za-z0-9_])", blob):
