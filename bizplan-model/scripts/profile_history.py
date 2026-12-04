@@ -777,6 +777,67 @@ def tax_section(months, by_account, section_of):
     return lines
 
 
+def year_section(months, by_account, section_of, revenue_accounts):
+    """Calendar-year totals and a like-for-like comparison of the last two years."""
+    years = sorted({month[:4] for month in months})
+    if len(years) < 2:
+        return []
+    in_year = {year: [month for month in months if month[:4] == year] for year in years}
+
+    def total(names, selected):
+        return sum(by_account[name][month] for name in names for month in selected)
+
+    cogs_names = [name for name in section_of if section_of[name] == "매출원가"]
+    sga_names = [name for name in section_of if section_of[name] == "판관비"]
+    ordered = sorted(revenue_accounts, key=lambda n: -abs(sum(by_account[n].values())))
+    items = [('매출 합계', revenue_accounts, 1)]
+    items += [("  " + name, [name], 1) for name in ordered] if len(ordered) > 1 else []
+    items += [('매출원가', cogs_names, 1), ('판관비', sga_names, 1)]
+
+    def operating(selected):
+        return total(revenue_accounts, selected) - total(cogs_names, selected) - total(sga_names, selected)
+
+    def margin(selected):
+        revenue = total(revenue_accounts, selected)
+        return operating(selected) / revenue if revenue else None
+
+    lines = ['## 연도별 비교', "", '연도마다 실적이 있는 달만 더했다. 달 수가 다른 해는 아래 같은 달 비교를 본다.', ""]
+    lines.append("| " + '항목' + " | " + " | ".join('{0}년 ({1}개월)'.format(year, len(in_year[year])) for year in years) + " |")
+    lines.append("|---|" + "---:|" * len(years))
+    for label, names, _ in items:
+        lines.append(f"| {label} | " + " | ".join(money(total(names, in_year[year])) for year in years) + " |")
+    lines.append("| " + '영업이익' + " | " + " | ".join(money(operating(in_year[year])) for year in years) + " |")
+    lines.append("| " + '영업이익률' + " | " + " | ".join(pct(margin(in_year[year])) if margin(in_year[year]) is not None else "-" for year in years) + " |")
+    lines.append("")
+    partial = [year for year in years if len(in_year[year]) < 12]
+    if partial:
+        lines.append('- 12개월을 채우지 못한 해: {0}'.format(", ".join(f"{year} ({in_year[year][0][5:]}~{in_year[year][-1][5:]})" for year in partial)))
+        lines.append("")
+    prior, last = years[-2], years[-1]
+    common = sorted({month[5:] for month in in_year[prior]} & {month[5:] for month in in_year[last]})
+    if not common:
+        return lines
+    prior_months = [f"{prior}-{mm}" for mm in common]
+    last_months = [f"{last}-{mm}" for mm in common]
+    lines.append('같은 달 비교: {0}년과 {1}년의 {2}~{3}월 ({4}개월)'.format(prior, last, common[0], common[-1], len(common)))
+    lines.append("")
+    lines.append("| " + '항목' + f" | {prior} | {last} | " + '증감' + " | " + '증감률' + " |")
+    lines.append("|---|---:|---:|---:|---:|")
+
+    def change_row(label, before, after):
+        rate = pct(after / before - 1) if before else "-"
+        return f"| {label} | {money(before)} | {money(after)} | {money(after - before)} | {rate} |"
+
+    for label, names, _ in items:
+        lines.append(change_row(label, total(names, prior_months), total(names, last_months)))
+    lines.append(change_row('영업이익', operating(prior_months), operating(last_months)))
+    before, after = margin(prior_months), margin(last_months)
+    if before is not None and after is not None:
+        lines.append("| " + '영업이익률' + f" | {pct(before)} | {pct(after)} | {(after - before) * 100:+.1f}%p | - |")
+    lines.append("")
+    return lines
+
+
 def profile(rows, journal_rows, sales_rows, contract_rows, bs_rows):
     months = sorted({row["month"] for row in rows})
     by_account = defaultdict(lambda: defaultdict(float))
@@ -798,6 +859,7 @@ def profile(rows, journal_rows, sales_rows, contract_rows, bs_rows):
     lines.append(f"- 매출 합계: {money(total_revenue)}")
     lines.append(f"- 영업이익 합계 (매출−매출원가−판관비): {money(sum(op))}")
     lines.append("")
+    lines.extend(year_section(months, by_account, section_of, revenue_accounts))
     lines.append("## 매출 계정")
     lines.append("")
     lines.append("| 계정 | 합계 | 비중 | 월 변동계수 | 성장 |")

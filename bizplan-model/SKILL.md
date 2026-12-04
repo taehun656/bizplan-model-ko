@@ -24,6 +24,14 @@ compatibility: Windows, Microsoft Excel(데스크톱), Python 3.10+, pywin32, op
 
 사용자의 언어로 답한다. 금액 단위는 기본 백만원이다.
 
+## 계획의 논리와 설명 문구
+
+모든 모델에 아래 세 가지를 지킨다. 자세한 기준과 넘기기 전 확인 항목은 `references/plan_narrative.md`에 있다. 설계 전에 한 번, 설명과 결과 요약을 쓰기 전에 다시 읽는다.
+
+1. **모델을 관통하는 논리 하나.** 어느 매출이 어떤 동인 때문에 바뀌는지, 그 동인 값이 어느 실적에서 나왔는지, 그 값이 낮아지면 결과가 어떻게 되는지가 매출에서 원가·투자·차입·현금까지 한 줄로 이어지게 설계한다. 매출 증감은 갈래별로 나눠 합이 전체와 맞게 하고, 확정된 매출과 추정으로 채운 매출을 따로 보여 준다.
+2. **짧고 바로 말하는 설명.** `basis`, 시트 설명, 결과 요약은 결과 → 크기 → 원인 → 근거 순으로 쓴다. 읽는 사람이 "올해 계획에서 어느 매출이 왜 늘었는지"를 한 번에 알 수 있어야 한다. 작업 이력, 버전 표기, 내부 기호, 완충 표현, 반복은 뺀다.
+3. **익숙한 용어.** 재무 항목은 재무·회계·경영기획 실무에서 쓰는 표준 용어로, 사업 내용은 그 회사 사람들이 평소 쓰는 말로 쓴다. 모델을 만들며 지은 이름은 풀어 쓰고, 같은 대상은 모든 시트에서 한 이름으로 부른다.
+
 ## 진행 순서
 
 각 단계 끝의 **확인** 표시는 사용자 답을 받고 넘어가는 지점이다. 나머지는 멈추지 않고 이어서 한다.
@@ -40,6 +48,8 @@ compatibility: Windows, Microsoft Excel(데스크톱), Python 3.10+, pywin32, op
 - 회사가 이미 정한 목표나 예산이 있는지(있으면 그 파일도 `Input`에)
 - 평소 쓰는 재무모델 양식이 있는지(있으면 견본 파일을 `Input`에)
 
+직전 2개 연도 실적을 통째로 넣는 사용자가 많다. 덜어 내라고 하지 않고 전부 받는다. 처리 기준은 `intake_checklist.md`의 "실적을 여러 해 통째로 받았을 때"를 따른다.
+
 사용자가 자료를 넣었다고 할 때까지 기다린다.
 
 ### 2. 자료 점검과 정규화
@@ -51,10 +61,10 @@ compatibility: Windows, Microsoft Excel(데스크톱), Python 3.10+, pywin32, op
 
 ### 3. 회사 이해와 모델 설계 — **확인**
 
-1. `python scripts/profile_history.py --data Work/normalized --out Work/profile.md`를 실행하고 읽는다.
-2. `references/driver_guide.md`를 읽고 판단한다: 이 회사는 무슨 사업을 하는가, 매출은 무엇에 따라 움직이는가, 어떤 비용이 매출을 따라가고 어떤 비용이 고정인가. 업종 이름을 맞히는 것이 목적이 아니다. 매출 라인마다 맞는 동인 유형을 고르는 것이 목적이다.
+1. `python scripts/profile_history.py --data Work/normalized --out Work/profile.md`를 실행하고 읽는다. 실적이 두 해 이상이면 "연도별 비교"에서 어느 매출과 비용이 늘고 줄었는지 먼저 본다.
+2. `references/driver_guide.md`와 `references/plan_narrative.md`를 읽고 판단한다: 이 회사는 무슨 사업을 하는가, 매출은 무엇에 따라 움직이는가, 어떤 비용이 매출을 따라가고 어떤 비용이 고정인가. 업종 이름을 맞히는 것이 목적이 아니다. 매출 라인마다 맞는 동인 유형을 고르는 것이 목적이다.
 3. `references/spec_schema.md`를 읽고 `Work/model_spec.json`을 쓴다. 가정값마다 근거(`basis`)를 적는다. 근거는 "실적 최근 12개월 평균", "사용자 지정", "차입 약정표" 같은 출처다.
-4. 사용자에게 설계를 설명하고 확인받는다. 표 하나와 질문 몇 개면 된다.
+4. 사용자에게 설계를 설명하고 확인받는다. `plan_narrative.md` 1절의 문장을 실제 숫자로 채워 첫머리에 두고, 표 하나와 질문 몇 개를 붙인다.
    - 매출 라인별 추정 방식과 핵심 가정
    - 비용의 변동/고정 구분과 기준값
    - 반드시 사용자가 정해야 하는 것: 최소 보유현금, 한도대출 한도, 만기 도래 차입의 처리(약정별 연장/상환), 임금 인상률, 투자 계획, Up·Down 시나리오의 정의
@@ -95,7 +105,7 @@ python scripts/verify_model.py Output/<파일>.xlsm --data Work/normalized --spe
 python scripts/make_model_map.py Output/<파일>.xlsm --out Output/<파일>_Map.html
 ```
 
-`Output/00_결과요약.md`를 쓴다. 구성은 다음과 같다.
+`Output/00_결과요약.md`를 쓴다. 첫머리에 계획의 중심 논리(매출 증감, 그 원인이 된 매출 갈래와 동인, 근거 실적, 낮은 경우의 결과)를 적고, `plan_narrative.md`의 넘기기 전 확인을 한다. 구성은 다음과 같다.
 
 1. 산출물 목록
 2. 결과: 직전 실적 연도, 당해 예상(실적 마감이 연중일 때만. 연말에 마감했으면 이 열은 없다), 계획 연도의 매출·EBITDA·영업이익·법인세·순이익·기말 차입금·기말 현금, 시나리오 비교. 이월세액공제를 적용한 모델은 연도별 공제 사용액과 기말 잔액도 제시한다.
@@ -138,6 +148,7 @@ python scripts/make_model_map.py Output/<파일>.xlsm --out Output/<파일>_Map.
 | `references/intake_checklist.md` | 1단계. 자료 요청 목록 |
 | `references/normalize_guide.md` | 2단계. 원자료를 표준 형식으로 옮길 때 |
 | `references/driver_guide.md` | 3단계. 업종과 동인 판단 |
+| `references/plan_narrative.md` | 3단계와 6단계. 계획의 논리, 설명 문구, 용어 |
 | `references/spec_schema.md` | 3~4단계. 설계서 작성 |
 | `references/format_rules.md` | 산출 Excel의 구성을 사용자에게 설명하거나 확장 시트를 붙일 때 |
 | `references/tax_rules_kr.md` | 3단계. 법인세 계산 기준(세율표, 이월결손금, 이월세액공제, 최저한세, 농어촌특별세, 납부 시기)과 신고자료 확인 항목 |
