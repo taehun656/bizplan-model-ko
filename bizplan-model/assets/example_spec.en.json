@@ -1,0 +1,75 @@
+{
+  "company": "Morrowglass Equipment Studio",
+  "language": "en",
+  "currency": "USD",
+  "unit": 1000,
+  "first_month": "2026-01",
+  "last_actual": "2026-12",
+  "plan_end": "2027-12",
+  "revenue_lines": [
+    {
+      "id": "kits", "label": "Equipment kits", "accounts": ["Equipment sales"],
+      "driver": "price_volume",
+      "basis": "Illustrative sales plan: 120 kits per month at USD 850, with modest unit growth.",
+      "params": {"quantity": 120, "price": 850, "annual_growth": 0.04}
+    },
+    {
+      "id": "service", "label": "Installation contracts", "accounts": ["Installation fees"],
+      "driver": "contracts", "basis": "Illustrative service register and expected new monthly awards.",
+      "params": {"new_monthly": 8500}
+    },
+    {
+      "id": "plans", "label": "Maintenance subscriptions", "accounts": ["Maintenance fees"],
+      "driver": "cohort", "basis": "Illustrative year-end customer count, monthly sign-ups and churn.",
+      "params": {"opening_customers": 85, "new_customers": 3, "churn": 0.02, "arpu": 115}
+    }
+  ],
+  "cost_lines": [
+    {
+      "id": "parts", "label": "Purchased parts", "section": "cogs", "accounts": ["Purchased parts"],
+      "method": "pct_of_revenue", "basis": "Illustrative kit bill of materials at 42% of equipment revenue.",
+      "params": {"revenue_ids": ["kits"], "rate": 0.42}
+    },
+    {
+      "id": "pay", "label": "Service team wages", "section": "cogs", "accounts": ["Service wages"],
+      "method": "per_headcount", "basis": "Illustrative role-level staffing and base pay.",
+      "params": {"role": "Service technician"}
+    },
+    {
+      "id": "rent", "label": "Facility rent", "section": "sga", "accounts": ["Facility rent"],
+      "method": "fixed_inflation", "basis": "Illustrative lease and annual escalation.",
+      "params": {"base_monthly": 8500, "annual_growth": 0.02}
+    }
+  ],
+  "wages": {
+    "basis": "Illustrative staffing plan of five technicians with a 3% annual increase.",
+    "annual_raise": 0.03,
+    "roles": [{"role": "Service technician", "count": 5, "monthly_cost": 4200, "start": "2026-01", "end": "2027-12"}]
+  },
+  "investment": {
+    "basis": "Illustrative May workshop equipment purchase with a five-year useful life.",
+    "monthly_capex": {"2027-05": 36000}, "method": "straight_line", "life_months": 60,
+    "opening_net_assets": 78000, "existing_monthly_dep": 1300
+  },
+  "working_capital": {"basis": "Illustrative collection, stockholding and supplier payment terms.", "dso": 32, "dio": 35, "dpo": 28},
+  "financing": {
+    "basis": "Illustrative cash reserve, facility register and agreed repayment date.",
+    "min_cash": 35000, "revolver_limit": 90000, "new_rate": 0.075, "revolver_rate": 0.065,
+    "opening_cash": 65000,
+    "facilities": [{"facility": "equipment_loan", "lender": "Illustrative lender", "type": "term",
+                    "balance": 60000, "rate": 0.055, "maturity": "2027-12", "note": "Illustrative bullet maturity"}],
+    "schedule": [{"facility": "equipment_loan", "month": "2027-12", "principal": 60000}]
+  },
+  "tax": {
+    "basis": "Illustrative effective tax rate, unused opening losses and quarterly advance policy.",
+    "regime": "flat", "rate": 0.25, "fy_start_month": 1, "loss_carryforward": 20000,
+    "loss_limit_override": 0.80, "payment_lag_months": 3, "quarterly_prepayment_rate": 0.50
+  },
+  "scenarios": {
+    "Base": {"basis": "Illustrative operating plan using approved volumes, pricing and staffing."},
+    "Up": {"multipliers": {"kits": 1.08}, "basis": "Illustrative 8% increase in unit shipments."},
+    "Down": {"multipliers": {"kits": 0.9}, "basis": "Illustrative 10% decrease in unit shipments."}
+  },
+  "cases": [{"label": "Installation pipeline uplift", "scenario": "Base", "basis": "Illustrative monthly billing from an additional installation contract.", "additions": {"service": 3000}}],
+  "extensions": [{"line_id": "service", "label": "One-time installation", "monthly": {"2027-06": 4500}}]
+}

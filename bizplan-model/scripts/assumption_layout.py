@@ -51,6 +51,10 @@ TAX_ERAS = ((2023, "pre2026", "2025년까지 개시"), (2026, "from2026", "2026�
 def initialize_tax_refs(m):
     """Reserve reference names before the IS and cash schedules are assembled."""
     tax = m.spec["tax"]
+    if tax.get("regime") == "flat":
+        from tax_flat import initialize_flat_refs
+        initialize_flat_refs(m)
+        return
     m.tax_vintage_inputs = tax.get("loss_vintages") or [{"fy_start": "unknown", "amount": 0}]
     keys = list(("fy_start_month", "is_sme", "corporation_type", "include_local", "installments",
                  "faithful_filing", "loss_limit_override", "loss_limit", "founded_fy",
@@ -657,7 +661,11 @@ def finalize_assumptions(m):
                     _item(m, row, caption, "지정 라인 합계", "", ", ".join(line_labels[k] for k in ids), "@")
                     row += 1
         if section == 4:
-            row = _tax_inputs(m, row)
+            if m.spec["tax"].get("regime") == "flat":
+                from tax_flat import flat_inputs
+                row = flat_inputs(m, row)
+            else:
+                row = _tax_inputs(m, row)
             row = _non_operating(m, row)
         row += 1
     _rewrite_finance(m, terms_refs)
@@ -732,16 +740,28 @@ def style_assumptions(ws, m):
         band.RowHeight = height
     ws.Columns("B:D").ColumnWidth = 3
     ws.Columns("E:F").ColumnWidth = 16
-    for key, low, high in (
+    tax_validation = (
         ("fy_start_month", 1, YEAR_MONTHS), (("prior", "months"), 1, YEAR_MONTHS),
         ("is_sme", 0, 1), (("prior", "is_sme"), 0, 1), ("include_local", 0, 1),
         ("installments", 0, 1), ("corporation_type", 0, 1), ("faithful_filing", 0, 1),
         ("loss_limit_override", 0, 1),
-    ):
+    )
+    if m.spec["tax"].get("regime") == "flat":
+        tax_validation = (("fy_start_month", 1, 12), ("payment_lag_months", 1, 12),
+                          ("rate", 0, 1), ("loss_limit_override", 0, 1), ("quarterly_prepayment_rate", 0, 1))
+    for key, low, high in tax_validation:
         address = m.tax_refs[key].rsplit("!", 1)[-1]
         rule = ws.Range(address).Validation
         rule.Delete()
-        rule.Add(2 if key == "loss_limit_override" else 1, 1, 1, str(low), str(high))
+        rule.Add(2 if key in ("rate", "loss_limit_override", "quarterly_prepayment_rate") else 1,
+                 1, 1, str(low), str(high))
+    if m.spec["tax"].get("regime") == "flat":
+        for key in ("loss_carryforward", "opening_payable", "opening_prepaid", "paid_to_date"):
+            address = m.tax_refs[key].rsplit("!", 1)[-1]
+            rule = ws.Range(address).Validation
+            rule.Delete()
+            rule.Add(2, 1, 7, "0")  # decimal, greater than or equal to zero
+            rule.IgnoreBlank = key != "loss_carryforward"
     validation = ws.Range("G7").Validation
     validation.Delete()
     validation.Add(1, 1, 5, "0")  # xlValidateWholeNumber, xlGreater

@@ -84,8 +84,8 @@ def _cash_assumptions(m):
     finance = m.spec.get("financing", {})
     for field in ("opening_cash", "min_cash", "revolver_limit", "new_rate", "revolver_rate"):
         _number(finance.get(field, 0), f"financing.{field}", 0, 1 if field.endswith("_rate") else None)
-    facilities = m.data.get("debt") or finance.get("facilities", [])
-    schedule = m.data.get("debt_schedule") or finance.get("schedule", [])
+    facilities = finance.get("facilities") or m.data.get("debt", [])
+    schedule = finance.get("schedule") or m.data.get("debt_schedule", [])
     balances = {}
     maturities = {}
     drawn_revolver = 0
@@ -96,6 +96,7 @@ def _cash_assumptions(m):
         balances[name] = _number(item.get("balance", 0), f"{name} 잔액", 0)
         if item.get("type") == "revolver":
             drawn_revolver += balances[name]
+        balances[name] += sum(item.get("draws", {}).values())
         _number(item.get("rate", 0), f"{name} 연이율", 0, 1)
         maturity = item["maturity"]
         if isinstance(maturity, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", maturity):
@@ -117,9 +118,10 @@ def _cash_assumptions(m):
         if month > m.spec["last_actual"]:
             if principal and month > maturities[name]:
                 raise ValueError(f"{name}: {month} 원금 상환이 약정 만기 이후입니다.")
-            repayments[name] += principal
-            if repayments[name] > balances[name] + 1e-6:
-                raise ValueError(f"{name}: 계획 상환 원금 합계가 실적 마감 잔액을 초과합니다.")
+            if month <= m.months[-1]:
+                repayments[name] += principal
+                if repayments[name] > balances[name] + 1e-6:
+                    raise ValueError(f"{name}: 계획 상환 원금 합계가 마감 잔액과 계획 인출 합계를 초과합니다.")
 
 
 def _actual_is(m, lines):

@@ -116,6 +116,15 @@ def build_input_checks(m):
 
     for index, asset in enumerate(m.spec["investment"]["asset_classes"]):
         base = 34 + 15 * index
+        if "declining_convention" in asset:
+            # Publish the editable inputs after the assumptions layout has relocated them.
+            choice = m.scalar_input_cells["투자비", base + 3]
+            m.named(f"Asset_DecliningConvention_{index + 1}", "전제사항", "$G$" + choice[1:])
+            m.named("Asset_FYStartMonth", *m.names[m.tax_refs["fy_start_month"]])
+            bind("투자비", "전제사항", choice,
+                 Domain(0, 0, integer=True) if asset.get("opening") else TOGGLE)
+            bind("투자비", "전제사항", m.scalar_input_cells["투자비", base + 1], Domain(1, integer=True))
+            bind("투자비", "전제사항", m.scalar_input_cells["투자비", base + 2], RATE)
         whole = asset.get("whole_units", False)
         qty, price = forecast(base + 4), forecast(base + 5)
         bind("투자비", "투자비", qty, Domain(0, integer=whole))
@@ -144,6 +153,17 @@ def build_input_checks(m):
         bind("활동 지표", "활동지표", address, POSITIVE if positive else AMOUNT)
     for group, label, sheet, address, _ in m.inputs:
         _registered_rule(bind, m, group, label, sheet, address)
+    if "Facility_PlannedDraws" in m.names:
+        facilities = m.spec["financing"]["facilities"]
+        for n, facility in enumerate(facilities):
+            row = 30 + len(facilities) + n
+            # If a paste populates a month outside the contractual window,
+            # report it even though those cells have no yellow entry style.
+            zero = Domain(0, 0, blank=True)
+            bind("금융조건", "금융조건", f"J{row}:{m.col(m.last)}{row}", zero)
+            after = next((i for i,t in enumerate(m.months) if i > m.last and t > facility["maturity"]), None)
+            if after is not None:
+                bind("금융조건", "금융조건", f"{m.col(after)}{row}:{last}{row}", zero)
 
     m.entry_domains = defaultdict(list)
     checks = defaultdict(list)
@@ -160,6 +180,8 @@ def _registered_rule(bind, m, group, label, sheet, address):
     domain = None
     if sheet == "금융조건" and label.endswith(" 연이율"):
         domain = RATE
+    elif sheet == "금융조건" and label.endswith(" / 계획 인출 (원)"):
+        domain = AMOUNT.optional()
     elif sheet == "전제사항" and group == "금융조건" and label.endswith(" 만기 처리"):
         domain = FACILITY
     elif group == "인건비":

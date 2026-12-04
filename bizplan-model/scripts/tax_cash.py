@@ -1,4 +1,4 @@
-"""Korean current tax payments and balance reconciliation (references/tax_rules_kr.md §5).
+"""Korean current tax payments and balance reconciliation (references/ko/tax_rules_kr.md §5).
 
 All worksheet amounts are in the workbook's display unit. Prepayments in excess
 of accrued tax are carried as a receivable, never as a negative payable.
@@ -24,6 +24,13 @@ RURAL_PAYABLE_ACCOUNTS = {"미지급농어촌특별세", "농어촌특별세미�
 
 
 def opening_accounts(tax):
+    if tax.get("regime") == "flat":
+        return {**OPENING_ACCOUNTS,
+                "national_payable": OPENING_ACCOUNTS["national_payable"] | {
+                    "incometaxespayable", "currentincometaxliability", "currenttaxliability", "corporatetaxpayable"},
+                "national_prepaid": OPENING_ACCOUNTS["national_prepaid"] | {
+                    "prepaidincometaxes", "currenttaxasset", "currenttaxassets", "incometaxreceivable",
+                    "incometaxesreceivable", "corporatetaxreceivable"}}
     if not credit_mode(tax):
         return OPENING_ACCOUNTS
     return {**OPENING_ACCOUNTS, "national_payable": OPENING_ACCOUNTS["national_payable"] | RURAL_PAYABLE_ACCOUNTS}

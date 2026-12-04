@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import say, write_text, wrote
+from common import say, write_text, wrote, source_amount_tolerance
 from excel_retry import BUSY_MESSAGE, ExcelShutdownBusy, busy, cleanup_after_error, cleanup_excel, quit_excel, retry_excel
 from palette_audit import inspect_palette, warnings_for
 from font_audit import inspect_fonts, font_warnings_for
@@ -147,33 +147,42 @@ def find_label_anywhere(book, keys):
     return None, None, None
 
 
-def value_as_won(value, label, unit_hint, model_unit):
-    """Won inputs keep '(원)' or H='원'. Display-unit inputs are scaled by Unit."""
+def value_as_won(value, label, unit_hint, model_unit, currency="KRW"):
+    """Convert a display value to its source currency using the workbook's own unit labels."""
     if value is None:
         return None
     hint = str(unit_hint).strip() if unit_hint is not None else ""
-    if "(원)" in str(label) or hint == "원":
-        return float(value)
-    if hint and ("백만" in hint or "천원" in hint or "표시" in hint):
-        return float(value) * model_unit
+    if currency == "KRW":
+        if "(원)" in str(label) or hint == "원":
+            return float(value)
+        if hint and ("백만" in hint or "천원" in hint or "표시" in hint):
+            return float(value) * model_unit
+    else:
+        from korean_currency import unit_label
+        display = unit_label(currency, model_unit)
+        if hint == currency or f"({currency})" in str(label):
+            return float(value)
+        if hint == display or f"({display})" in str(label) or "표시" in hint:
+            return float(value) * model_unit
     if abs(float(value)) >= model_unit:
         return float(value)
     return float(value) * model_unit
 
 
 def read_labeled_amount(book, meta, needle, keys, model_unit):
+    currency = (meta.get("info") or {}).get("currency", "KRW")
     found = find_meta_input(meta, needle)
     if found:
         sheet, addr, label = found
         cell = book.Worksheets(sheet).Range(addr.replace("$", "").split(":")[0])
         hint = book.Worksheets(sheet).Cells(cell.Row, cell.Column + 1).Value2
-        return value_as_won(cell.Value2, label, hint, model_unit), f"{sheet}!{addr}"
+        return value_as_won(cell.Value2, label, hint, model_unit, currency), f"{sheet}!{addr}"
     ws, row, text = find_label_anywhere(book, keys)
     if ws is None:
         return None, ""
     value = ws.Cells(row, 7).Value2
     hint = ws.Cells(row, 8).Value2
-    return value_as_won(value, text, hint, model_unit), f"{ws.Name}!G{row}"
+    return value_as_won(value, text, hint, model_unit, currency), f"{ws.Name}!G{row}"
 
 
 def find_axis_row(ws, months, start_col, end_col):
@@ -329,7 +338,8 @@ def open_excel(path):
     return excel, book
 
 
-def check_cases(excel, book, failures):
+def check_cases(excel, book, failures, language="ko", case_check=None):
+    en = language == "en"
     try:
         case = book.Names("SN_Case").RefersToRange
         live = book.Names("SN_Live").RefersToRange
@@ -338,8 +348,8 @@ def check_cases(excel, book, failures):
     except Exception as exc:
         if busy(exc):
             raise
-        failures.append("민감도 이름 정의를 읽지 못했다: " + type(exc).__name__)
-        return "확인 못 함"
+        failures.append(("Cannot read scenario defined names: " if en else "민감도 이름 정의를 읽지 못했다: ") + type(exc).__name__)
+        return "Unavailable" if en else "확인 못 함"
     original = case.Value2
     worst = 0.0
     bad = 0
@@ -351,10 +361,13 @@ def check_cases(excel, book, failures):
         for index, number in enumerate(numbers, 1):
             case.Value2 = number
             excel.Calculate()
+            if case_check:
+                case_check(number)
             left = flat(live.Value2)
             right = flat(store.Columns(index).Value2)
             if len(left) != len(right):
-                failures.append(f"케이스 {number}: 현재값 {len(left)}칸, 저장값 {len(right)}칸")
+                failures.append(f"Scenario {number}: {len(left)} live values vs {len(right)} stored values." if en else
+                                f"케이스 {number}: 현재값 {len(left)}칸, 저장값 {len(right)}칸")
                 bad += 1
                 continue
             for item, stored in zip(left, right):
@@ -366,7 +379,10 @@ def check_cases(excel, book, failures):
                 except (TypeError, ValueError):
                     worst = worst
                 if bad <= 8:
-                    failures.append(f"케이스 {number} 저장값이 현재 계산과 다름: {item} / {stored}")
+                    failures.append(f"Scenario {number} snapshot mismatch: {item} / {stored}" if en else
+                                    f"케이스 {number} 저장값이 현재 계산과 다름: {item} / {stored}")
+    if en:
+        return f"{bad} snapshot mismatches; maximum difference {worst}." if bad else f"PASS ({len(numbers)} scenarios)."
     if bad:
         return f"실패 {bad}칸, 최대 차이 {worst}"
     return f"통과 ({len(numbers)}개 케이스)"
@@ -383,6 +399,9 @@ IS_LINES = (
 
 def tie_out(book, meta, data, failures):
     info = meta["info"]
+    currency = info.get("currency", "KRW")
+    tolerance = source_amount_tolerance(currency)
+    suffix = "원" if currency == "KRW" else " " + currency
     unit = float(info.get("unit") or 1)
     months = months_of(info["first_month"], info["plan_end"])
     start_col = int(float(info["first_month_col"]))
@@ -410,10 +429,12 @@ def tie_out(book, meta, data, failures):
         return lines, []
     axis = row_values(income, axis_row, start_col, end_col)
     csv_rows = read_csv(Path(data) / "is_monthly.csv")
+    from input_sections import canonical_section
     bucket = {}
     for row in csv_rows:
-        bucket.setdefault(row["month"], {}).setdefault(row["section"], 0.0)
-        bucket[row["month"]][row["section"]] += num(row["amount"])
+        section = canonical_section(row["section"])
+        bucket.setdefault(row["month"], {}).setdefault(section, 0.0)
+        bucket[row["month"]][section] += num(row["amount"])
     series = {}
     for name, (row, _text) in located.items():
         series[name] = row_values(income, row, start_col, end_col) if row else []
@@ -443,13 +464,13 @@ def tie_out(book, meta, data, failures):
                     op_bad += 1
                 continue
             gap = abs(float(model) * unit - target)
-            if gap > 1:
+            if gap > tolerance:
                 if counter == "rev":
                     rev_bad += 1
                 else:
                     op_bad += 1
                 if rev_bad + op_bad <= 8:
-                    failures.append(f"{month} {label} 차이 {gap:.2f}원")
+                    failures.append(f"{month} {label} 차이 {gap:.2f}{suffix}")
     lines.append(f"- 실적 매출 대사 ({located['매출'][1]}): {'실패 ' + str(rev_bad) + '개월' if rev_bad else '통과'}")
     lines.append(f"- 실적 영업이익 대사 ({located['영업이익'][1]}): {'실패 ' + str(op_bad) + '개월' if op_bad else '통과'}")
     continuity = continuity_warnings(
@@ -475,10 +496,10 @@ def tie_out(book, meta, data, failures):
                 if assets[i] is None and claims[i] is None:
                     continue
                 gap = abs(float(assets[i] or 0) - float(claims[i] or 0)) * unit
-                if gap > 1:
+                if gap > tolerance:
                     bad += 1
                     if bad <= 6:
-                        failures.append(f"{month} BS 대차 차이 {gap:.2f}원")
+                        failures.append(f"{month} BS 대차 차이 {gap:.2f}{suffix}")
             lines.append(f"- BS 대차: {'실패 ' + str(bad) + '개월' if bad else '통과'}")
     cash = sheet_or_none(book, "CF")
     funding = sheet_or_none(book, "재원조달")
@@ -500,14 +521,14 @@ def tie_out(book, meta, data, failures):
     for i, month in enumerate(months):
         if month <= last_actual:
             continue
-        if i < len(cash_vals) and cash_vals[i] is not None and float(cash_vals[i]) * unit + 1 < minimum:
+        if i < len(cash_vals) and cash_vals[i] is not None and float(cash_vals[i]) * unit + tolerance < minimum:
             cash_bad += 1
             if cash_bad <= 6:
                 failures.append(f"{month} 기말 현금이 최소 현금보다 작다")
         if i >= len(add_vals) or i >= len(old_vals):
             continue
         used = float(add_vals[i] or 0) + float(old_vals[i] or 0)
-        if used * unit > limit + 1:
+        if used * unit > limit + tolerance:
             limit_bad += 1
             if limit_bad <= 6:
                 failures.append(f"{month} 한도대출 잔액이 한도를 넘는다")
@@ -523,7 +544,7 @@ def names_for_box(book, sheet, box):
         text = item.attr_text or ""
         if "!" not in text:
             continue
-        owner, addr = text.split("!", 1)
+        owner, addr = text.rsplit("!", 1)
         owner = owner.strip("=").strip("'").replace("''", "'")
         if owner != sheet:
             continue
@@ -792,7 +813,10 @@ def effective_tax_lines(book, meta):
         rate = f"{tax / pretax * 100:.1f}%" if pretax > 0 else "확인 못 함"
         lines.append(f"| {year} | {tax:,.1f} | {pretax:,.1f} | {rate} |")
     lines.append("")
-    lines.append("금액은 모델 표시 단위다. 모델은 이 비율이 아니라 법인세법 세율표로 세액을 계산한다.")
+    if "Tax_Regime_Flat" in meta.get("defined", {}):
+        lines.append("금액은 모델 표시 단위다. 추정 법인세는 이월결손금 공제 후 과세소득에 설계서의 단일 세율을 적용한다.")
+    else:
+        lines.append("금액은 모델 표시 단위다. 모델은 이 비율이 아니라 법인세법 세율표로 세액을 계산한다.")
     return lines
 
 
@@ -915,6 +939,10 @@ def maturity_repayment(book, info):
 
 
 def render(path, data, meta, formula, failures, notes, warnings, continuity, case_text, tax_lines, balance_lines, dscr_report):
+    if meta.get("info", {}).get("language") == "en":
+        from english_report import render_english
+        return render_english(path, data, meta, formula, failures, notes, warnings, continuity, case_text,
+                              tax_lines, balance_lines, dscr_report)
     warn_items = list(continuity or []) + list(formula.get("extra_warnings") or []) + list(warnings or [])
     lines = ["# 모델 검증", "", f"파일: `{path}`", f"자료: `{data}`", ""]
     lines.append("결과: " + ("실패" if failures else "통과"))
@@ -1004,11 +1032,12 @@ class ExcelChecks:
     case_text: str = "확인 못 함"
 
 
-def check_excel_session(path, data, meta, result):
+def check_excel_session(path, data, meta, result, spec_path=None):
+    en = meta.get("info", {}).get("language") == "en"
     excel, book = open_excel(path)
     with cleanup_excel(lambda: close_excel(excel, book)):
         if not meta.get("present"):
-            result.failures.append("모델정보 또는 META_Info가 없다")
+            result.failures.append("The model metadata is missing." if en else "모델정보 또는 META_Info가 없다")
         else:
             table = book.Names("META_Checks").RefersToRange.Value2
             rows = table if isinstance(table[0], tuple) else (table,)
@@ -1016,7 +1045,8 @@ def check_excel_session(path, data, meta, result):
                 name, sheet, cell, expected = row[:4]
                 got = book.Worksheets(sheet).Range(cell).Value2
                 if not (got == expected or same(got, expected)):
-                    result.failures.append(f"META_Checks {name}: {got} (기대 {expected})")
+                    result.failures.append(f"META_Checks {name}: {got} (expected {expected})" if en else
+                                           f"META_Checks {name}: {got} (기대 {expected})")
                 result.notes.append(f"{name}: {got}")
             try:
                 circ = excel.CircularReference
@@ -1025,41 +1055,65 @@ def check_excel_session(path, data, meta, result):
                     raise
                 circ = None
             if circ is not None:
-                result.failures.append("순환 참조 " + str(circ.Address))
-                result.notes.append("순환 참조 있음")
+                result.failures.append(("Circular reference " if en else "순환 참조 ") + str(circ.Address))
+                result.notes.append("Circular reference detected." if en else "순환 참조 있음")
             else:
-                result.notes.append("순환 참조 없음")
+                result.notes.append("No circular references." if en else "순환 참조 없음")
             errors = com_errors(book)
             if errors:
-                result.failures.append("오류 값 " + ", ".join(errors[:8]))
+                result.failures.append(("Excel calculation errors: " if en else "오류 값 ") + ", ".join(errors[:8]))
             else:
-                result.notes.append("계산된 오류 값 없음")
-            result.tie_lines, result.continuity = tie_out(book, meta, data, result.failures)
-            tax_warns, result.tax_lines = tax_table_lines(book)
-            result.tax_lines = result.tax_lines + [""] + effective_tax_lines(book, meta)
-            balance_warns, result.balance_lines = balance_jump_lines(book, meta)
-            dscr_warns, result.dscr_lines = dscr_lines(book, meta)
-            result.extra_warnings = tax_warns + balance_warns + dscr_warns
-            result.case_text = check_cases(excel, book, result.failures)
+                result.notes.append("No Excel calculation errors." if en else "계산된 오류 값 없음")
+            from planned_finance_verify import feature_case_check
+            case_check = feature_case_check(book, meta, data, spec_path, result)
+            if en:
+                from english_verification import audit_financials
+                audit_financials(book, meta, data, result)
+                result.case_text = check_cases(excel, book, result.failures, "en", case_check)
+            else:
+                result.tie_lines, result.continuity = tie_out(book, meta, data, result.failures)
+                if "Tax_Regime_Flat" in meta.get("defined", {}):
+                    from tax_flat_verify import verify_flat_workbook
+                    errors, result.tax_lines = verify_flat_workbook(book, meta)
+                    result.failures.extend(errors)
+                    tax_warns = []
+                else:
+                    tax_warns, result.tax_lines = tax_table_lines(book)
+                result.tax_lines = result.tax_lines + [""] + effective_tax_lines(book, meta)
+                balance_warns, result.balance_lines = balance_jump_lines(book, meta)
+                dscr_warns, result.dscr_lines = dscr_lines(book, meta)
+                result.extra_warnings = tax_warns + balance_warns + dscr_warns
+                result.case_text = check_cases(excel, book, result.failures, case_check=case_check)
             if "ACT_Lines" in meta["defined"]:
                 from activity_verify import verify_activity
                 result.notes.extend(verify_activity(excel, book, meta, data, result.failures))
 
 
-def verify_in_excel(path, data, meta):
+def verify_in_excel(path, data, meta, spec_path=None):
     result = None
+    en = meta.get("info", {}).get("language") == "en"
 
     def attempt():
         nonlocal result
         # A fresh read-only session also needs fresh diagnostics after an interrupted check.
         result = ExcelChecks()
-        check_excel_session(path, data, meta, result)
+        if en:
+            result.tax_lines = ["- Not verified."]
+            result.balance_lines = ["- Not verified."]
+            result.dscr_lines = ["- Not verified."]
+            result.case_text = "Not verified."
+        check_excel_session(path, data, meta, result, spec_path)
 
     try:
         retry_excel(attempt, attempts=3)
     except Exception as exc:
         if busy(exc) or isinstance(exc, ExcelShutdownBusy):
-            result.failures.append(BUSY_MESSAGE)
+            result.failures.append("Excel remained busy. Close the private workbook and rerun verification." if en else BUSY_MESSAGE)
+        elif en:
+            from english_locale import EnglishLocale
+            inputs = {"accounts": meta.get("user_text", ())}
+            locale = EnglishLocale(meta.get("info", {}), inputs)
+            result.failures.append("Excel recalculation failed: " + locale.error(exc))
         else:
             import traceback
             tail = " | ".join(traceback.format_exc().strip().splitlines()[-4:])
@@ -1073,16 +1127,20 @@ def main():
     parser.add_argument("--data", type=Path)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--spec", type=Path)
-    parser.add_argument("--sources", nargs="+", type=Path, help="합산 파일에 저장된 회사별 값을 원본 모델과 대조")
+    parser.add_argument("--sources", nargs="+", type=Path, help="Reconcile each entity in a combined workbook to its source model")
     args = parser.parse_args()
     if not args.workbook.exists():
         say("FAIL workbook missing")
         return 2
     meta = load_meta(args.workbook)
+    language = meta["info"].get("language", "ko")
+    en = language == "en"
     if meta["info"].get("kind") == "combined":
         from combine_verify import verify_combined
         return verify_combined(args.workbook, meta, args.sources, args.out)
     if args.sources or args.data is None or args.out is None:
+        if en:
+            parser.error("Individual model verification requires --data and --out. Use --sources for combined workbooks.")
         parser.error("법인별 모델 검증에는 --data 및 --out이 필요합니다. --sources는 합산용입니다.")
     if not (args.data / "is_monthly.csv").exists():
         say("FAIL is_monthly.csv missing")
@@ -1090,13 +1148,13 @@ def main():
     failures = []
     stale = model_is_stale(meta, args.spec)
     if stale:
-        failures.append(stale)
+        failures.append("The workbook predates the source specification. Rebuild it before verification." if en else stale)
     formula = scan_formulas(args.workbook)
     for key in ("offset", "indirect", "array", "external", "ref"):
         if formula["forbidden"][key]:
             failures.append(f"{key} {len(formula['forbidden'][key])}")
     formula["constants"] = constant_cells(args.workbook, meta) if meta.get("present") else []
-    result = verify_in_excel(args.workbook, args.data, meta)
+    result = verify_in_excel(args.workbook, args.data, meta, args.spec)
     failures.extend(result.failures)
     notes = result.notes
     formula["tie_lines"] = result.tie_lines
@@ -1108,12 +1166,21 @@ def main():
     case_text = result.case_text
     warnings = input_warnings(args.workbook, meta, formula["edges"]) if meta.get("present") else []
     palette = inspect_palette(args.workbook)
-    palette_warnings = warnings_for(palette)
-    font_warnings = font_warnings_for(inspect_fonts(args.workbook))
+    if en:
+        from workbook_scan import scan_english_package
+        content = scan_english_package(args.workbook, meta.get("user_text", ()))
+        formula["english_package"] = content
+        failures.extend(content["errors"])
+        if content["characters"]:
+            failures.append(f"{content['characters']} generated Hangul characters remain. " + "; ".join(content["examples"]))
+    palette_warnings = warnings_for(palette, language) if en else warnings_for(palette)
+    font_warnings = font_warnings_for(inspect_fonts(args.workbook, "en"), "en") if en else font_warnings_for(inspect_fonts(args.workbook))
+    if en and font_warnings:
+        failures.append(f"The English workbook contains {len(font_warnings)} font groups outside Arial.")
     extra_warnings.extend(palette_warnings + font_warnings)
     formula["extra_warnings"] = extra_warnings
-    notes.append(f"통합문서 색상 검사: 경고 {len(palette_warnings)}건")
-    notes.append(f"통합문서 글꼴 검사: 경고 {len(font_warnings)}건")
+    notes.append(f"Workbook palette: {len(palette_warnings)} warnings." if en else f"통합문서 색상 검사: 경고 {len(palette_warnings)}건")
+    notes.append(f"Workbook fonts: {len(font_warnings)} warnings." if en else f"통합문서 글꼴 검사: 경고 {len(font_warnings)}건")
     write_text(args.out, render(
         args.workbook, args.data, meta, formula, failures, notes, warnings, continuity, case_text,
         tax_lines, balance_lines, dscr_report,

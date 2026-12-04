@@ -6,6 +6,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime
 import hashlib
+import json
 from pathlib import Path
 import os
 import re
@@ -51,8 +52,15 @@ def aggregate(sheet,row,first,last,mode):
     return f'={mode.upper()}({region})'
 
 class Model:
-    def __init__(self,spec,data):
+    def __init__(self,spec,data,source_spec=None):
         self.spec,self.data=spec,data
+        if spec.get('language') == 'en':
+            from english_locale import EnglishLocale, source_values
+            self.english_locale = EnglishLocale(source_spec if source_spec is not None else spec, data)
+            self.source_ids = {id(s) for s in source_values(spec, data) if s in self.english_locale.user_text}
+        elif spec.get('currency', 'KRW') != 'KRW':
+            from english_locale import source_values
+            self.source_ids = {id(s) for s in source_values(spec, data)}
         self.months=timeline(spec['first_month'],spec['plan_end'])
         self.last=self.months.index(spec['last_actual'])
         self.bs=bool(spec.get('statements',{}).get('bs',True) and data.get('bs_monthly'))
@@ -66,6 +74,8 @@ class Model:
         self.sheets=[s for s in MAIN if self.bs or s not in ('BS','BS명세')]
         for i,line in enumerate(spec['revenue_lines'],1):
             safe=re.sub(r"[\[\]:*?/\'\x00-\x1f]",'_',line['label'])
+            if spec.get('language') == 'en':
+                safe = safe.replace(chr(92),'_')
             name=f'매출{i:02}_{safe}'[:31]
             self.details[line['id']]=name;self.sheets.append(name)
         self.activity_lines = [line for line in spec['revenue_lines'] if line['driver'] == 'activity']
@@ -82,6 +92,7 @@ class Model:
         self.cases=[{'label':n,'scenario':n} for n in ('Base','Up','Down')]+spec.get('cases',[])
 
     def initialize_grid(self):
+        self.source_cells = set()
         self.grid={s:{} for s in self.sheets}
         self.names={}; self.inputs=[]; self.checks=[]; self.paint=defaultdict(list)
         self.params, self.monthly_inputs = [], []
@@ -94,6 +105,8 @@ class Model:
         if value is None:return
         if not (1<=r<=1048576 and 1<=c<=16384):raise ValueError(f'Excel 범위 초과 {s} ({r},{c})')
         if isinstance(value,str) and (kind!='formula' or not value.startswith('=')):
+            if id(value) in getattr(self, 'source_ids', ()):
+                self.source_cells.add((s,r,c))
             value="'"+value  # never interpret source text as an Excel expression
         self.grid[s][r,c]=value
     def row(self,s,row,label,values,kind='formula',annual='sum'):
@@ -221,6 +234,10 @@ def finalize_controls(m):
         ('META_Sheets',['sheet','role','stage','description'],[[sh,*m.roles[sh]] for sh in m.sheets]),
         ('META_Inputs',['group','label','sheet','cell','description'],m.inputs),
         ('META_Checks',['name','sheet','cell','expected'],checks)]
+    if m.spec.get('language') == 'en' or m.spec['tax'].get('regime') == 'flat':
+        metadata[0][2].extend([['language',m.spec.get('language','ko')],
+                               ['currency',m.spec.get('currency','KRW')],
+                               ['tax_regime',m.spec['tax'].get('regime','flat')]])
     r=5
     for name,header,rows in metadata:
         m.table(meta,r,1,[header,*rows]);m.named(name,meta,f'$A${r}:${letter(len(header))}${r+len(rows)}')
@@ -274,8 +291,8 @@ def private_excel(temp):
         win32com.__gen_path__ = previous_path
         win32com.gen_py.__path__ = previous_search
 
-def write_sheet(ws,m, extra_style=None):
-    name=ws.Name;grid=m.grid[name]
+def write_sheet(ws,m, extra_style=None, currency_labels=None):
+    name=ws.Name;grid=currency_labels.grid(name) if currency_labels else m.grid[name]
     lastrow=max(r for r,c in grid);lastcol=max(c for r,c in grid)
     block=ws.Range(f'A1:{letter(lastcol)}{lastrow}')
     values=tuple(tuple(grid.get((r,c)) for c in range(1,lastcol+1)) for r in range(1,lastrow+1))
@@ -309,6 +326,9 @@ def finalize_hierarchy(m):
             col=2 if row in m.sections[sheet] else m.levels[sheet].get(row,3)
             if col!=2 and (row,2) in grid and (row,col) not in grid:
                 grid[row,col]=grid.pop((row,2))
+                if (sheet,row,2) in m.source_cells:
+                    m.source_cells.remove((sheet,row,2))
+                    m.source_cells.add((sheet,row,col))
 
 
 def resolve_tax_references(m):
@@ -359,14 +379,29 @@ def populate_individual_cases(excel,wb,m):
 
 def to_excel_file(m,out):
     prepare_model(m)
+    if m.spec.get('language') == 'en':
+        from english_verification import add_english_verify_names
+        from combine_sources import add_english_statement_rows
+        add_english_verify_names(m)
+        add_english_statement_rows(m)
     from results_charts import build_charts
     write_prepared_model(m,out,populate_individual_cases,build_charts)
 
 def write_prepared_model(m,out,populate_cases,draw_charts,extra_style=None):
-    template=Path(__file__).resolve().parent.parent/'assets'/'template.xlsm'
-    if not template.exists():raise ValueError('assets/template.xlsm을 찾을 수 없습니다.')
+    english = m.spec.get('language') == 'en'
+    assets = Path(__file__).resolve().parent.parent/'assets'
+    template = assets/('template.en.xlsm' if english else 'template.xlsm')
+    currency_labels = None
+    if english:
+        from english_locale import EnglishLocale, attach_provenance
+        locale = getattr(m, 'english_locale', None) or EnglishLocale(m.spec, getattr(m,'data',None))
+        attach_provenance(m, locale)
+    elif m.spec.get('currency', 'KRW') != 'KRW':
+        from korean_currency import KoreanCurrency
+        currency_labels = KoreanCurrency(m)
+    if not template.exists():raise ValueError(f'Missing template: {template.name}' if english else 'assets/template.xlsm을 찾을 수 없습니다.')
     out=out.resolve()
-    if out.suffix.lower()!='.xlsm' or out==template:raise ValueError('--out은 템플릿과 다른 .xlsm 파일이어야 합니다.')
+    if out.suffix.lower()!='.xlsm' or out in (assets/'template.xlsm', assets/'template.en.xlsm'):raise ValueError('--out은 템플릿과 다른 .xlsm 파일이어야 합니다.')
     out.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='bizplan-',ignore_cleanup_errors=True) as temp:
         staged=Path(temp)/'result'/out.name
@@ -392,7 +427,7 @@ def write_prepared_model(m,out,populate_cases,draw_charts,extra_style=None):
             for n,(sh,addr) in m.names.items():wb.Names.Add(Name=n,RefersTo='='+abscell(sh,addr))
             for title in m.sheets:
                 s=wb.Worksheets.Item(title)
-                try:write_sheet(s,m,extra_style)
+                try:write_sheet(s,m,extra_style,currency_labels)
                 except Exception as exc:raise ValueError(f'{s.Name} 시트 작성 오류: {exc}') from exc
             populate_cases(excel,wb,m)
             def named(n):return wb.Names(n).RefersToRange
@@ -401,7 +436,9 @@ def write_prepared_model(m,out,populate_cases,draw_charts,extra_style=None):
                 got=wb.Worksheets(s).Range(addr).Value2
                 if got!=expected:raise ValueError(f'검증 실패: {name} ({s}!{addr} = {got}, 기대 {expected})')
             from workbook_style import style_typed_cells
-            style_typed_cells(wb, m)
+            # Every operation in this pass sets a font. Repeating it after
+            # CalculateFull refuses a call is safe, including a partial pass.
+            com_call(lambda: style_typed_cells(wb, m))
             results = wb.Worksheets('민감도및결과')
             method(results,'Activate')
             draw_charts(results,m)
@@ -413,6 +450,9 @@ def write_prepared_model(m,out,populate_cases,draw_charts,extra_style=None):
             wb = excel = None
         from dashboard import finalize_button_styles
         finalize_button_styles(staged)
+        if english:
+            from english_package import render_english_package
+            render_english_package(staged, m, locale)
         # Excel lock files stay local. Publish atomically even on a mounted drive.
         publish=None
         try:
@@ -469,40 +509,49 @@ def main():
     backup=out.with_name(out.name+'.prev')
     log=(args.log or out.with_name('build_log.md')).resolve()
     template=Path(__file__).resolve().parents[1]/'assets/template.xlsm'
-    inputs={args.spec.resolve(),template.resolve()}
+    inputs={args.spec.resolve(),template.resolve(),template.with_name('template.en.xlsm').resolve()}
+    try:
+        raw = json.loads(args.spec.read_text(encoding='utf-8-sig'))
+    except (OSError, UnicodeError, ValueError):
+        raw = {}
+    english = isinstance(raw, dict) and raw.get('language') == 'en'
+    if english:
+        from english_locale import EnglishLocale
+        locale = EnglishLocale(raw)
     try:
         if out.suffix.lower()!='.xlsm' or out in inputs or log in inputs|{out,backup} or log.is_relative_to(args.data.resolve()):
             raise ValueError('입력·템플릿·출력·로그 경로를 서로 다른 파일로 지정하세요.')
         out.parent.mkdir(parents=True,exist_ok=True)
         log.parent.mkdir(parents=True,exist_ok=True)
         with output_lock(out), build_log(log) as stream:
-            print('# 모델 빌드', f'설계서: {args.spec}', f'자료: {args.data}', f'산출: {out}', sep='\n\n', file=stream)
+            heading = ('# Model build', f'Specification: {args.spec}', f'Data: {args.data}', f'Output: {out}') if english else ('# 모델 빌드', f'설계서: {args.spec}', f'자료: {args.data}', f'산출: {out}')
+            print(*heading, sep='\n\n', file=stream)
             errors=None
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter('always')
                 try:
                     if out.exists():
                         os.replace(out,backup)
-                        print(f'\n이전 산출물 보관: {backup}',file=stream)
+                        print(f'\nPrevious output saved: {backup}' if english else f'\n이전 산출물 보관: {backup}',file=stream)
                     spec,data=load_inputs(args.spec,args.data)
                     for attempt in range(3):
                         try:
-                            to_excel_file(Model(spec,data),out)
+                            to_excel_file(Model(spec,data,raw),out)
                             break
                         except Exception as exc:
                             if not busy(exc) or attempt==2:raise
-                            print(f'\nExcel 일시 호출 거절로 재시도 {attempt+1}: {exc}',file=stream)
+                            print(f'\n{locale.error(exc)} Retrying ({attempt+1}).' if english else f'\nExcel 일시 호출 거절로 재시도 {attempt+1}: {exc}',file=stream)
                             time.sleep(1)
-                except Exception:
-                    errors=traceback.format_exc()
+                except Exception as exc:
+                    errors=f'{type(exc).__name__}: {locale.error(exc)}' if english else traceback.format_exc()
             for warning in caught:
-                print(f'\n경고: {warning.message}',file=stream)
+                print(f'\nWarning: {locale.text(str(warning.message))}' if english else f'\n경고: {warning.message}',file=stream)
             if errors:
-                print('\n결과: 실패',errors,sep='\n\n',file=stream)
+                print('\nResult: failed' if english else '\n결과: 실패',errors,sep='\n\n',file=stream)
                 print(f'FAIL build; warnings={len(caught)}; see build log')
                 return 1
             size=out.stat().st_size
-            print(f'\n결과: 성공 ({size:,} bytes)',file=stream)
+            print(f'\nResult: passed ({size:,} bytes)' if english else f'\n결과: 성공 ({size:,} bytes)',file=stream)
             print(f'WROTE model ({size} bytes); warnings={len(caught)}')
     except (OSError,ValueError) as exc:
         print(f'FAIL build setup ({type(exc).__name__}); check output and log paths')

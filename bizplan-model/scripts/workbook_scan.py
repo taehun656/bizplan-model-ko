@@ -6,6 +6,7 @@ from pathlib import Path
 from openpyxl import load_workbook
 from openpyxl.utils import column_index_from_string, range_boundaries
 from openpyxl.worksheet.formula import ArrayFormula
+from english_package import scan_english_package
 
 REF = re.compile(
     r"(?:'(?P<quoted>(?:[^']|'')+)'|(?P<bare>[A-Za-z0-9_\uac00-\ud7a3]+))!"
@@ -43,7 +44,7 @@ def load_meta(path):
         for name in book.defined_names:
             item = book.defined_names[name]
             defined[name] = item.attr_text
-        if "모델정보" not in book.sheetnames or "META_Info" not in defined:
+        if "META_Info" not in defined:
             return {"defined": defined, "info": {}, "sheets": [], "inputs": [], "checks": [], "present": False}
         info = table(book, defined["META_Info"])
         return {
@@ -53,13 +54,15 @@ def load_meta(path):
             "sheets": records(table(book, defined["META_Sheets"])),
             "inputs": records(table(book, defined["META_Inputs"])),
             "checks": records(table(book, defined["META_Checks"])),
+            **({"user_text": [row["text"] for row in records(table(book, defined["META_UserText"]))
+                             if isinstance(row.get("text"), str)]} if "META_UserText" in defined else {}),
         }
     finally:
         book.close()
 
 
 def table(book, refers):
-    sheet, addr = refers.split("!")
+    sheet, addr = refers.rsplit("!", 1)
     sheet = sheet.strip("=").strip("'").replace("''", "'")
     ws = book[sheet]
     min_col, min_row, max_col, max_row = range_boundaries(addr.replace("$", ""))
@@ -142,7 +145,7 @@ def unit_cell(book):
     text = book.defined_names["Unit"].attr_text
     if "!" not in text:
         return None
-    sheet, addr = text.split("!")
+    sheet, addr = text.rsplit("!", 1)
     sheet = sheet.strip("=").strip("'").replace("''", "'")
     addr = addr.replace("$", "")
     if ":" in addr:
@@ -225,7 +228,7 @@ def named_boxes(book, names):
         text = book.defined_names[name].attr_text
         if "!" not in text:
             continue
-        sheet, addr = text.split("!")
+        sheet, addr = text.rsplit("!", 1)
         sheet = sheet.strip("=").strip("'").replace("''", "'")
         boxes.setdefault(sheet, []).append(parse_box(addr))
     return boxes

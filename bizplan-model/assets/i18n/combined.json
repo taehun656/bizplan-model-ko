@@ -1,0 +1,12 @@
+{
+  "exact": {
+    "BS 미작성 · 재무상태표가 없는 회사": "Combined balance sheet omitted · companies without a balance sheet",
+    "소계 반영": "included in subtotal"
+  },
+  "patterns": {},
+  "terms": {
+    "년 회사별 기여 · 단위 ": " company contributions · ",
+    "  |  원본 생성 ": "  |  built ",
+    "  |  읽은 시각 ": "  |  captured "
+  }
+}

@@ -3,6 +3,15 @@
   "title": "Monthly business plan model specification",
   "type": "object",
   "properties": {
+    "language": {
+      "enum": ["ko", "en"],
+      "default": "ko"
+    },
+    "currency": {
+      "type": "string",
+      "pattern": "^[A-Z]{3}$",
+      "default": "KRW"
+    },
     "company": {
       "$ref": "#/$defs/text"
     },
@@ -172,6 +181,10 @@
                   "straight_line",
                   "declining"
                 ]
+              },
+              "declining_convention": {
+                "type": "string",
+                "enum": ["monthly", "fiscal_year"]
               },
               "life_months": {
                 "type": "integer",
@@ -370,6 +383,9 @@
     "tax": {
       "type": "object",
       "properties": {
+        "regime": {"enum": ["kr", "flat"]},
+        "payment_lag_months": {"type": "integer", "minimum": 1, "maximum": 12},
+        "quarterly_prepayment_rate": {"type": "number", "minimum": 0, "maximum": 1},
         "rate": {},
         "loss_carryforward": {
           "type": "number",
@@ -1070,7 +1086,7 @@
             "$ref": "#/$defs/month"
           },
           "additionalProperties": {
-            "type": "integer",
+            "type": "number",
             "minimum": 0
           },
           "default": {}
@@ -1081,7 +1097,7 @@
             "$ref": "#/$defs/month"
           },
           "additionalProperties": {
-            "type": "integer"
+            "type": "number"
           },
           "default": {}
         }
@@ -1105,15 +1121,10 @@
             "$ref": "#/$defs/month"
           },
           "amount": {
-            "type": "integer"
+            "type": "number"
           },
           "bs_section": {
-            "enum": [
-              "유동자산",
-              "비유동자산",
-              "유동부채",
-              "비유동부채"
-            ]
+            "enum": ["유동자산", "비유동자산", "유동부채", "비유동부채", "current_assets", "noncurrent_assets", "non_current_assets", "current_liabilities", "noncurrent_liabilities", "non_current_liabilities"]
           }
         },
         "required": [
@@ -1134,6 +1145,20 @@
     "plan_end",
     "revenue_lines",
     "cost_lines"
+  ],
+  "allOf": [
+    {
+      "if": {"properties": {"currency": {"const": "KRW"}}},
+      "then": {
+        "properties": {
+          "equity": {"properties": {
+            "dividends": {"additionalProperties": {"type": "integer"}},
+            "contributions": {"additionalProperties": {"type": "integer"}}
+          }},
+          "other_items": {"items": {"properties": {"amount": {"type": "integer"}}}}
+        }
+      }
+    }
   ],
   "$defs": {
     "text": {
@@ -1757,10 +1782,7 @@
               "default": ""
             },
             "section": {
-              "enum": [
-                "매출원가",
-                "판관비"
-              ]
+              "enum": ["매출원가", "판관비", "cogs", "sga"]
             },
             "method": {
               "const": "pct_of_revenue"
@@ -1842,10 +1864,7 @@
               "default": ""
             },
             "section": {
-              "enum": [
-                "매출원가",
-                "판관비"
-              ]
+              "enum": ["매출원가", "판관비", "cogs", "sga"]
             },
             "method": {
               "const": "fixed_inflation"
@@ -1933,10 +1952,7 @@
               "default": ""
             },
             "section": {
-              "enum": [
-                "매출원가",
-                "판관비"
-              ]
+              "enum": ["매출원가", "판관비", "cogs", "sga"]
             },
             "method": {
               "const": "per_headcount"
@@ -1990,10 +2006,7 @@
               "default": ""
             },
             "section": {
-              "enum": [
-                "매출원가",
-                "판관비"
-              ]
+              "enum": ["매출원가", "판관비", "cogs", "sga"]
             },
             "method": {
               "const": "manual"
@@ -2043,10 +2056,7 @@
               "default": ""
             },
             "section": {
-              "enum": [
-                "매출원가",
-                "판관비"
-              ]
+              "enum": ["매출원가", "판관비", "cogs", "sga"]
             },
             "method": {
               "const": "mixed"
@@ -2136,10 +2146,7 @@
               "default": ""
             },
             "section": {
-              "enum": [
-                "매출원가",
-                "판관비"
-              ]
+              "enum": ["매출원가", "판관비", "cogs", "sga"]
             },
             "method": {
               "const": "pct_of_line"
@@ -2212,10 +2219,7 @@
               "default": ""
             },
             "section": {
-              "enum": [
-                "매출원가",
-                "판관비"
-              ]
+              "enum": ["매출원가", "판관비", "cogs", "sga"]
             },
             "method": {
               "const": "per_metric"
@@ -2296,10 +2300,7 @@
               "default": ""
             },
             "section": {
-              "enum": [
-                "매출원가",
-                "판관비"
-              ]
+              "enum": ["매출원가", "판관비", "cogs", "sga"]
             },
             "method": {
               "const": "per_activity"
@@ -2374,10 +2375,7 @@
               "default": ""
             },
             "section": {
-              "enum": [
-                "매출원가",
-                "판관비"
-              ]
+              "enum": ["매출원가", "판관비", "cogs", "sga"]
             },
             "method": {
               "const": "consumption"
@@ -2576,6 +2574,11 @@
         "note": {
           "type": "string"
         },
+        "draws": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/month"},
+          "additionalProperties": {"type": "number", "minimum": 0}
+        },
         "at_maturity": {
           "enum": [
             "repay",
@@ -2588,6 +2591,7 @@
         "facility"
       ],
       "anyOf": [
+        {"type": "object", "required": ["draws"]},
         {
           "type": "object",
           "required": [

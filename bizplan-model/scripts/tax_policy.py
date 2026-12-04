@@ -1,4 +1,4 @@
-"""Korean current-tax policy and model defaults from references/tax_rules_kr.md."""
+"""Korean current-tax policy and model defaults from references/ko/tax_rules_kr.md."""
 from copy import deepcopy
 from decimal import Decimal
 import re
@@ -91,6 +91,8 @@ def _warn(message):
 def warn_zero_tax_payable(spec, data, opening_accounts):
     """Compare the last completed legal FY's booked expense with cutoff liabilities."""
     tax = spec["tax"]
+    if tax.get("regime") == "flat":
+        return
     cutoff = spec["last_actual"]
     forecast_start = fiscal_period(tax, shift_month(cutoff, 1))[0]
     prior_start, prior_end = fiscal_period(tax, shift_month(forecast_start, -1))
@@ -175,9 +177,17 @@ def _normalize_credit_inputs(spec, first_forecast_fy):
             raise ValueError(f"tax.new_credits: 추정 대상 사업연도의 개시 연도를 지정하세요 ({start})")
 
 
-def normalize_tax(spec):
+def normalize_tax(spec, *, raw_tax=None):
     """Validate tax-specific relationships after scalar/schema validation."""
     tax = spec["tax"]
+    regime = tax.get("regime", "flat" if spec.get("language") == "en" else "kr")
+    if regime == "flat":
+        from tax_flat import normalize_flat_tax
+        return normalize_flat_tax(spec, raw_tax)
+    if spec.get("currency", "KRW") != "KRW":
+        raise ValueError("tax.regime kr requires a KRW-denominated model for statutory tax brackets and payment thresholds.")
+    if any(key in tax for key in ("payment_lag_months", "quarterly_prepayment_rate")):
+        raise ValueError("tax: payment_lag_months and quarterly_prepayment_rate require the flat regime.")
     if "rate" in tax:
         del tax["rate"]
         _warn("단일 세율은 쓰지 않습니다. 법인세법 세율표로 계산합니다.")

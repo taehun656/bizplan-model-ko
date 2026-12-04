@@ -1,4 +1,4 @@
-"""Workbook formulas for Korean current income tax (references/tax_rules_kr.md)."""
+"""Workbook formulas for Korean current income tax (references/ko/tax_rules_kr.md)."""
 
 
 from tax_policy import (credit_mode, INTERIM_PERIOD_MONTHS, LOSS_LIFE_OLD, LOSS_LIFE_NEW, NEW_LOSS_LIFE_START,

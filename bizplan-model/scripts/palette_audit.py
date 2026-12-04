@@ -322,7 +322,15 @@ def inspect_palette(path):
     return list(rows.values())
 
 
-def warnings_for(rows):
+def warnings_for(rows, language="ko"):
+    if language == "en":
+        issues = {"색상표 밖": "Color outside the workbook palette", "셀 사용 제한": "Restricted cell color",
+                  "탭 사용 제한": "Restricted tab color", "직접 RGB 미지정": "Chart color is not an explicit RGB value"}
+        def english_warning(row):
+            location = row["locations"][0].replace("시트 탭", "worksheet tab").replace("조건부 서식", "conditional formatting")
+            location = location.replace(" / 규칙 ", " / rule ")
+            return f"{issues[row['issue']]} at {row['sheet']}!{location}: {row['color']} ({row['count']} locations)"
+        return [english_warning(row) for row in rows if row["issue"]]
     return [f"색상 검사 {row['issue']} · {row['sheet']}!{row['locations'][0]} · "
             f"{row['purpose']} · {row['color']} ({row['source']}, {row['count']}곳)"
             for row in rows if row["issue"]]

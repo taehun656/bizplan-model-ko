@@ -2,6 +2,7 @@
 """List files in an Input folder and guess which planning sources they are."""
 import argparse
 import csv
+import json
 import re
 import sys
 from datetime import date, datetime
@@ -9,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import say, write_text, wrote
+from input_language import add_language_argument, english, reporting, source_currency
 from excel_retry import cleanup_excel, quit_excel, retry_excel
 
 WORDS = (
@@ -28,6 +30,26 @@ TAGS = (
     ("인원", ("인원", "직군", "headcount", "급여명세")),
     ("고정자산", ("고정자산", "내용연수", "감가상각방법", "취득가")),
 )
+ENGLISH_TYPES = {
+    "분개장": ("General ledger", ("general ledger", "journal entries", "debit", "credit")),
+    "손익": ("Income statement", ("income statement", "profit and loss", "gross profit", "operating profit")),
+    "재무상태표": ("Balance sheet", ("balance sheet", "financial position", "total assets", "total liabilities")),
+    "상환스케줄": ("Debt repayment schedule", ("repayment schedule", "amortization schedule", "principal repayment")),
+    "차입": ("Debt facilities", ("credit agreement", "debt facility", "lender", "borrowings")),
+    "계약": ("Revenue contracts", ("contract value", "billing amount", "customer contracts")),
+    "판매계획": ("Sales plan", ("sales plan", "sales forecast", "sales budget")),
+    "판매수량": ("Sales volume", ("quantity", "units sold", "unit price")),
+    "계정과목": ("Chart of accounts", ("chart of accounts", "account code")),
+    "인원": ("Payroll and headcount", ("headcount", "wages", "payroll")),
+    "고정자산": ("Fixed assets", ("fixed asset", "depreciation method", "useful life")),
+    "기타": ("Other", ()),
+}
+NORMALIZED_TYPES = {
+    "is_monthly": "손익", "bs_monthly": "재무상태표", "journal": "분개장", "debt": "차입",
+    "debt_schedule": "상환스케줄", "revenue_items": "계약", "sales_volume": "판매수량",
+    "headcount": "인원", "fixed_assets": "고정자산",
+}
+ENGLISH_LAYOUT = {"월별 표": "Monthly table", "표": "Table", "표가 아님": "Unstructured"}
 MONTH_EXACT = re.compile(r"^(20\d{2})\s*(?:[-./]\s*(0[1-9]|1[0-2])|년\s*(0?[1-9]|1[0-2])\s*월)$")
 MONTH_HEADERS = {"월", "납입월", "귀속월", "기준월", "month"}
 DATE_HEADERS = {"일자", "전표일자", "거래일자", "전기일자", "날짜", "거래일", "date"}
@@ -74,10 +96,13 @@ def header_score(values):
     return hits * 10 + min(len(texts), 20) - numbers * 3
 
 
-def classify(blob):
+def classify(blob, filename=""):
+    if english() and Path(filename).stem in NORMALIZED_TYPES:
+        return [NORMALIZED_TYPES[Path(filename).stem]]
     found = []
     for tag, keys in TAGS:
-        if any(key.lower() in blob.lower() for key in keys):
+        signals = keys + ENGLISH_TYPES[tag][1] if english() else keys
+        if any(key.lower() in blob.lower() for key in signals):
             found.append(tag)
     if "차입" in found and "상환스케줄" in found:
         pass
@@ -108,7 +133,8 @@ def unit_phrases(rows):
             if cell is None or isinstance(cell, (datetime, date, int, float)):
                 continue
             text = str(cell).replace("\n", " ").strip()
-            if text.startswith("단위") or "단위:" in text or "단위：" in text:
+            english_units = (english() or source_currency() != "KRW") and re.search(r"\b(?:currency|units?|amounts in)\s*[:=]|\b(?:[A-Z]{3})\s+(?:in whole currency units|thousands?|millions?|billions?)\b", text, re.I)
+            if text.startswith("단위") or "단위:" in text or "단위：" in text or english_units:
                 found.append(text)
     return found[:3]
 
@@ -199,7 +225,7 @@ def sheet_report(title, rows, merged=0, filename=""):
         "header_preview": [text_of(c) for c in header if text_of(c)][:12],
         "months": (found[0], found[-1]) if found else None,
         "layout": layout,
-        "tags": classify(" ".join((filename, title, header_text))),
+        "tags": classify(" ".join((filename, title, header_text)), filename),
         "merged": merged,
         "units": units[:3],
     }
@@ -295,7 +321,11 @@ def coverage(files):
 
 
 def render(folder, files):
+    if english():
+        return render_english(folder, files)
     lines = [f"# 입력 자료 목록", "", f"폴더: `{folder}`", ""]
+    if source_currency() != "KRW":
+        lines.extend([f"지정한 입력 통화: {source_currency()}", ""])
     if not files:
         lines.append("파일이 없다.")
         lines.append("")
@@ -344,11 +374,71 @@ def render(folder, files):
     return "\n".join(lines) + "\n"
 
 
+def render_english(folder, files):
+    def types(tags):
+        return ", ".join(ENGLISH_TYPES.get(key, (key, ()))[0] for key in sorted(set(tags)))
+
+    lines = ["# Source inventory", "", f"Folder: `{folder}`", ""]
+    if source_currency() != "KRW":
+        lines.extend([f"Specified source currency: {source_currency()}", ""])
+    found = set()
+    if files:
+        lines.extend(["| File | Format | Bytes | Likely contents |", "|---|---|---:|---|"])
+    else:
+        lines.append("No files were found.")
+    for item in files:
+        tags = {key for sheet in item["sheets"] for key in sheet.get("tags", [])}
+        found.update(tags)
+        lines.append(f"| {item['path']} | {item['suffix']} | {item['bytes']} | {types(tags) or item['error'] or 'Unknown'} |")
+    for item in files:
+        lines.extend(["", f"## {item['path']}", ""])
+        if item["error"]:
+            lines.append("Unable to read file: " + item["error"])
+            continue
+        if item["suffix"] == ".pdf":
+            lines.append(f"Estimated pages: {item['sheets'][0]['rows']}. Text was not extracted.")
+            continue
+        for sheet in item["sheets"]:
+            lines.extend(["", f"### {sheet['title']}", ""])
+            limit = " (first 400 rows)" if item["suffix"] in (".xlsx", ".xlsm", ".xltx", ".xls") else ""
+            lines.append(f"- Nonempty rows{limit}: {sheet['rows']}")
+            if sheet.get("encoding"):
+                lines.append("- Encoding: " + sheet["encoding"])
+            if sheet.get("merged"):
+                lines.append(f"- Merged ranges: {sheet['merged']}")
+            lines.append("- Layout: " + ENGLISH_LAYOUT.get(sheet.get("layout"), "Unknown"))
+            header = f"row {sheet['header']} ({', '.join(sheet['header_preview'])})" if sheet.get("header") else "Unknown"
+            period = " to ".join(sheet["months"]) if sheet.get("months") else "Unknown"
+            lines.extend(["- Likely header: " + header, "- Observed period: " + period])
+            if sheet.get("units"):
+                lines.append("- Units stated in source: " + ", ".join(sheet["units"]))
+            lines.append("- Likely contents: " + types(sheet.get("tags", [])))
+    lines.extend(["", "## Source coverage", ""])
+    for label, tags in (("Required monthly income statement or general ledger", ("손익", "분개장")),
+                        ("Monthly balance sheets", ("재무상태표",)), ("Debt agreements", ("차입",)),
+                        ("Debt repayment schedule", ("상환스케줄",)), ("Contract schedule", ("계약",)),
+                        ("Sales volume and prices", ("판매수량", "판매계획")), ("Staffing", ("인원",)),
+                        ("Fixed-asset register", ("고정자산",))):
+        lines.append(f"- {label}: {'Found' if found.intersection(tags) else 'Not identified'}")
+    return "\n".join(lines) + "\n"
+
+
 def main():
     parser = argparse.ArgumentParser(description="Inventory an Input folder.")
     parser.add_argument("input_dir", type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    add_language_argument(parser, default=None)
+    parser.add_argument("--currency", help="Source currency code")
+    parser.add_argument("--spec", type=Path, help="Optional specification for language and currency")
     args = parser.parse_args()
+    spec = json.loads(args.spec.read_text(encoding="utf-8-sig")) if args.spec else {}
+    if not isinstance(spec, dict):
+        parser.error("--spec must contain a JSON object")
+    with reporting(args.language or spec.get("language", "ko"), args.currency or spec.get("currency", "KRW")):
+        return run_inventory(args)
+
+
+def run_inventory(args):
     folder = args.input_dir
     if not folder.is_dir():
         say("FAIL input folder missing")

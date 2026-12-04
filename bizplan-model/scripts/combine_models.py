@@ -19,6 +19,7 @@ from openpyxl.utils.datetime import to_excel
 from build_model import (INFO, Model, build_log, busy, method, output_lock, ref, write_prepared_model)
 from combine_sources import (BS, CF, CHECK_KEYS, DEBT, DRAWN, FUND, INV, IS, NEW_BAL, OCF,
                              SERVICE, SOURCE_DSCR, TAX, align_sources, capture, digest, excel_errors, inspect_source, readonly_excel)
+from combine_contract import CANONICAL_LINES, DETAIL_SHEETS, LINE_IDS, SHEET_IDS
 from dashboard import MULTIPLE
 from style_guide import setup_guide
 from workbook_style import setup_toc
@@ -47,26 +48,28 @@ HEADER = ("month","statement","line","amount","description")
 HEADER_KO = ("월","구분","줄","금액","설명")
 
 
-def read_adjustments(path,months,has_bs):
+def read_adjustments(path,months,has_bs,language="ko"):
+    en = language == "en"
     if not path:
         return []
     with path.open(encoding="utf-8-sig",newline="") as f:
         reader=csv.reader(f)
         if tuple(next(reader,())) not in (HEADER,HEADER_KO):
-            raise ValueError("제거 CSV 머리글: "+",".join(HEADER))
+            raise ValueError(("Expected elimination headers: " if en else "제거 CSV 머리글: ")+",".join(HEADER))
         rows=[]
         for n,row in enumerate(reader,2):
             if not row: continue
-            if len(row)!=5: raise ValueError(f"제거 CSV {n}행: 5개 열이 필요합니다.")
+            if len(row)!=5: raise ValueError(f"Eliminations CSV row {n} requires five fields." if en else f"제거 CSV {n}행: 5개 열이 필요합니다.")
             month,sh,label,amount,description=(v.strip() for v in row)
-            sh={"손익":"IS","재무상태":"BS"}.get(sh,sh)
+            sh={"손익":"IS","재무상태":"BS"}.get(sh,sh.upper())
+            label=CANONICAL_LINES.get(label.casefold(),label)
             if month not in months or label not in ADJUSTABLE.get(sh,()):
-                raise ValueError(f"제거 CSV {n}행: 월 또는 조정 대상 줄을 확인하세요 ({month}, {sh}, {label}).")
+                raise ValueError(f"Eliminations CSV row {n}: invalid month or target ({month}, {sh}, {row[2]})." if en else f"제거 CSV {n}행: 월 또는 조정 대상 줄을 확인하세요 ({month}, {sh}, {label}).")
             if sh=="BS" and not has_bs and label not in ("기말 현금","유동차입금","비유동차입금"):
-                raise ValueError(f"제거 CSV {n}행: 일부 원본에 BS가 없어 {label}을 조정할 수 없습니다.")
+                raise ValueError(f"Eliminations CSV row {n}: {row[2]} requires a balance sheet for every source." if en else f"제거 CSV {n}행: 일부 원본에 BS가 없어 {label}을 조정할 수 없습니다.")
             try: number=float(amount)
-            except ValueError as exc: raise ValueError(f"제거 CSV {n}행: 금액 오류") from exc
-            if not math.isfinite(number): raise ValueError(f"제거 CSV {n}행: 유한한 금액이 필요합니다.")
+            except ValueError as exc: raise ValueError(f"Eliminations CSV row {n}: invalid amount." if en else f"제거 CSV {n}행: 금액 오류") from exc
+            if not math.isfinite(number): raise ValueError(f"Eliminations CSV row {n}: amount must be finite." if en else f"제거 CSV {n}행: 유한한 금액이 필요합니다.")
             rows.append((month,sh,label,number,description))
         return rows
 
@@ -83,9 +86,24 @@ def complete_sum(addresses,adjustment="0"):
 class Combined(Model):
     combined=True
 
-    def __init__(self,name,sources,months,adjustments):
+    def __init__(self,name,sources,months,adjustments,language=None):
         self.sources,self.months,self.adjustments=sources,months,adjustments
         self.spec={"company":name,"unit":sources[0].info["unit"]}
+        language = language or sources[0].language
+        if language == "en" or sources[0].currency != "KRW":
+            self.spec.update(language=language,currency=sources[0].currency,tax={"regime":"entity"})
+        self.source_user_text = {name, *(s.company for s in sources), *(s.path.name for s in sources),
+                                 *(case for _,case in sources[0].cases),
+                                 *(row[4] for row in adjustments)}
+        for src in sources:
+            self.source_user_text.update(src.meta.get("user_text", ()))
+            self.source_user_text.update(label for (sh,label) in src.rows if sh in DETAIL_SHEETS)
+        self.source_ids = {id(name), *(id(row[4]) for row in adjustments)}
+        for src in sources:
+            self.source_ids.update((id(src.company),id(src.path.name)))
+            self.source_ids.update(id(text) for text in src.meta.get("user_text", ()))
+            self.source_ids.update(id(case) for _,case in src.cases)
+            self.source_ids.update(id(label) for sh,label in src.rows if sh in DETAIL_SHEETS)
         self.last=months.index(sources[0].info["last_actual"])
         self.years=defaultdict(list)
         for i,month in enumerate(months): self.years[month[:4]].append(i)
@@ -98,11 +116,12 @@ class Combined(Model):
         self.stores=[]
         for i,src in enumerate(sources,1):
             stem=re.sub(r"[\[\]:*?/\\'\x00-\x1f]","_",src.company).strip()
-            sheet=stem[:28]+"_저장"
+            ending = "_저장"
+            sheet=stem[:31-len(ending)]+ending
             existing={s.casefold() for s in self.stores}
             suffix_number=i
             while sheet.casefold() in existing:
-                suffix=f"_{suffix_number}_저장"
+                suffix=f"_{suffix_number}{ending}"
                 sheet=stem[:31-len(suffix)]+suffix
                 suffix_number+=1
             self.stores.append(sheet)
@@ -330,6 +349,9 @@ def metadata(m):
     info=[("kind","combined"),("company",m.spec["company"]),("unit",m.spec["unit"]),
           ("first_month",m.months[0]),("last_actual",m.months[m.last]),("plan_end",m.months[-1]),
           ("first_month_col",10),("last_month_col",9+len(m.months)),("version","1.1"),("built_at",m.built_at)]
+    en = m.spec.get("language") == "en"
+    if en or m.spec.get("currency","KRW") != "KRW":
+        info += [("language",m.spec["language"]),("currency",m.spec["currency"]),("tax_regime","entity")]
     info += [(f"source_{i}",s.path.name) for i,s in enumerate(m.sources,1)]
     tables=[
         ("META_Info",["key","value"],info),
@@ -341,6 +363,18 @@ def metadata(m):
         ("META_StoredLines",["store","source_sheet","label","first_case_row"],
             [(sheet,*key,r) for sheet,rows in zip(m.stores,m.store_rows) for key,r in rows.items()]),
         ("META_CombinedLines",["sheet","label","total_row"],[(*key,rows[0]) for key,rows in m.lines.items()])]
+    if en:
+        # Stable IDs let the verifier reconcile a translated worksheet without
+        # inferring the accounts from its visible labels. User detail labels
+        # remain exactly as supplied by their sources.
+        for name,header,rows in tables:
+            if name not in ("META_StoredLines","META_CombinedLines"):
+                continue
+            prefix = 1 if name == "META_StoredLines" else 0
+            header.extend(["group_id","line_id"])
+            for i, row in enumerate(rows):
+                sh, label = row[prefix:prefix+2]
+                rows[i] = (*row, SHEET_IDS[sh], label if sh in DETAIL_SHEETS else LINE_IDS[label])
     r=5
     for name,header,rows in tables:
         m.table("모델정보",r,1,[header,*rows]);m.named(name,"모델정보",f"$A${r}:${letter(len(header))}${r+len(rows)}")
@@ -359,31 +393,44 @@ def calculate_cases(app,wb,m):
     switch.Value2=1
 
 
-def run(args,log):
+def run(args,log, sources=None):
     from combine_dashboard import build_results, style_combined
     from results_charts import build_charts
-    sources=[inspect_source(path) for path in args.models]
-    months=align_sources(sources,args.align)
-    rows=read_adjustments(args.eliminations,months,all(("BS","자산총계") in s.rows for s in sources))
+    sources = sources or [inspect_source(path) for path in args.models]
+    language = getattr(args,"language",None) or sources[0].language
+    en = language == "en"
+    months=align_sources(sources,args.align,language)
+    rows=read_adjustments(args.eliminations,months,all(("BS","자산총계") in s.rows for s in sources),language)
     with readonly_excel() as app:
         for s in sources:
             capture(app,s,months)
-            print(f"- {s.company} | {s.path.name} | {len(s.cases)}개 케이스 | SHA-256 {s.hash}",file=log)
-    m=Combined(args.name,sources,months,rows)
+            case_text = f"{len(s.cases)} scenarios" if en else f"{len(s.cases)}개 케이스"
+            print(f"- {s.company} | {s.path.name} | {case_text} | SHA-256 {s.hash}",file=log)
+    m=Combined(args.name,sources,months,rows,language)
     headings(m);stores(m);adjustments(m);statements(m);checks(m);build_results(m);metadata(m)
     # Move only company detail captions, leaving elimination criteria labels in B.
     for sh,bands in m.outlines.items():
         for first,last in bands:
             for r in range(first,last+1):
                 m.grid[sh][r,4]=m.grid[sh].pop((r,2));m.level(sh,r,4)
+                if (sh,r,2) in m.source_cells:
+                    m.source_cells.remove((sh,r,2)); m.source_cells.add((sh,r,4))
     for s in sources:
-        if digest(s.path)!=s.hash: raise ValueError(f"{s.path.name}: 합산 도중 원본이 변경되었습니다.")
+        if digest(s.path)!=s.hash: raise ValueError(f"{s.path.name}: source changed during combination." if en else f"{s.path.name}: 합산 도중 원본이 변경되었습니다.")
     write_prepared_model(m,args.out,calculate_cases,build_charts,style_combined)
-    print(f"- 월 {months[0]} ~ {months[-1]}, 제거 {len(rows)}건, BS {'포함' if m.bs else '생략'}",file=log)
+    if en:
+        print(f"- {months[0]} to {months[-1]}, {len(rows)} elimination entries, balance sheet {'included' if m.bs else 'omitted'}.",file=log)
+        return
+    summary = f"- 월 {months[0]} ~ {months[-1]}, 제거 {len(rows)}건, BS {'포함' if m.bs else '생략'}"
+    if sources[0].currency != "KRW":
+        from korean_currency import unit_label
+        summary += ", 표시 단위 " + unit_label(sources[0].currency, m.spec["unit"])
+    print(summary,file=log)
 
 
 def main():
-    parser=argparse.ArgumentParser(description="법인별 사업계획 모델을 케이스별로 단순 합산합니다.")
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--language",choices=("en","ko"),help="Output language (default: language of the first source).")
     parser.add_argument("--models",nargs="+",type=Path,required=True)
     parser.add_argument("--name",required=True)
     parser.add_argument("--out",type=Path,required=True)
@@ -395,28 +442,42 @@ def main():
     backup=args.out.with_suffix(args.out.suffix+".prev")
     log=(args.log or args.out.with_suffix(".build_log.md")).resolve()
     template=Path(__file__).resolve().parents[1]/"assets"/"template.xlsm"
-    inputs={p.resolve() for p in [*args.models,template]+([args.eliminations] if args.eliminations else [])}
+    inputs={p.resolve() for p in [*args.models,template,template.with_name("template.en.xlsm")]+([args.eliminations] if args.eliminations else [])}
+    en = args.language == "en"
     try:
         if args.out.suffix.lower()!=".xlsm" or not args.name.strip() or len(args.models)<2:
-            raise ValueError("모델 두 개 이상, 합산 이름 및 .xlsm 산출 경로가 필요합니다.")
+            raise ValueError("Provide at least two models, a combined name and an .xlsm output path." if en else "모델 두 개 이상, 합산 이름 및 .xlsm 산출 경로가 필요합니다.")
         if len({args.out,backup,log})!=3 or inputs.intersection({args.out,backup,log}):
-            raise ValueError("원본·제거 CSV·템플릿·산출·백업·로그 경로는 서로 달라야 합니다.")
+            raise ValueError("Use distinct source, CSV, template, output, backup and log paths." if en else "원본·제거 CSV·템플릿·산출·백업·로그 경로는 서로 달라야 합니다.")
         args.out.parent.mkdir(parents=True,exist_ok=True);log.parent.mkdir(parents=True,exist_ok=True)
         with output_lock(args.out),build_log(log) as stream:
-            print("# 합산 빌드\n",args.name,file=stream)
-            if args.out.exists(): os.replace(args.out,backup)
             try:
+                sources = [inspect_source(path) for path in args.models]
+                args.language = args.language or sources[0].language
+                en = args.language == "en"
+                heading = "# Combined model build" if en else "# 합산 빌드"
+                print(heading + "\n",args.name,file=stream)
+                align_sources(sources,args.align,args.language)
+                if args.out.exists(): os.replace(args.out,backup)
                 for attempt in range(3):
-                    try: run(args,stream);break
+                    try: run(args,stream,sources);break
                     except Exception as exc:
                         if not busy(exc) or attempt==2: raise
-                        print(f"Excel 호출 재시도 {attempt+1}",file=stream);time.sleep(1)
-            except Exception:
-                traceback.print_exc(file=stream);raise
-            print("\n결과: 성공",file=stream)
-        print(f"합산 완료: {args.out}");return 0
+                        print(f"Retrying Excel call {attempt+1}" if en else f"Excel 호출 재시도 {attempt+1}",file=stream);time.sleep(1)
+            except Exception as exc:
+                if en:
+                    from english_locale import EnglishLocale
+                    print("Result: failed", EnglishLocale({"language":"en"}).error(exc),sep=" | ",file=stream)
+                else:
+                    traceback.print_exc(file=stream)
+                raise
+            print("\n" + ("Result: success" if en else "결과: 성공"),file=stream)
+        print(f"Combined workbook created: {args.out}" if en else f"합산 완료: {args.out}");return 0
     except Exception as exc:
-        print(f"합산 실패: {exc}",file=sys.stderr);return 1
+        if en:
+            from english_locale import EnglishLocale
+            exc = EnglishLocale({"language":"en"}).error(exc)
+        print(f"Combination failed: {exc}" if en else f"합산 실패: {exc}",file=sys.stderr);return 1
 
 
 if __name__=="__main__":

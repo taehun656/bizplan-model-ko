@@ -3,6 +3,11 @@
 from pathlib import Path
 
 
+def source_amount_tolerance(currency):
+    """Retain the KRW allowance. Detect one-cent discrepancies in other currencies."""
+    return 1.0 if currency == "KRW" else 0.005
+
+
 def write_text(path, text):
     dest = Path(path)
     dest.parent.mkdir(parents=True, exist_ok=True)

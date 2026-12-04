@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Build a single-file model map from workbook metadata and formulas."""
 import argparse
+from html import escape
 import json
 import re
 import sys
@@ -13,6 +14,7 @@ from openpyxl.formula import Tokenizer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import say, write_text, wrote
+from map_language import caption, english_unit, translate_template
 from verify_model import LOCAL_REF, local_ref_hits
 from workbook_scan import REF, load_meta, model_is_stale, parse_box, scan_formulas
 from openpyxl.utils import column_index_from_string
@@ -79,11 +81,14 @@ SECTION_HEADER = re.compile(r"^(\d+)\.\s+")
 MONTHLY_NOTE = re.compile(r"월별 입력:\s*(.+?)\s*시트\s*(\d+)\s*행")
 
 
-def unit_label(unit):
+def unit_label(unit, currency="KRW"):
     try:
         number = int(float(unit))
     except (TypeError, ValueError):
         return "단위 확인 못 함"
+    if currency != "KRW":
+        from korean_currency import unit_label as currency_unit_label
+        return "단위 " + currency_unit_label(currency, number)
     names = {1: "원", 1000: "천원", 10000: "만원", 1000000: "백만원", 100000000: "억원"}
     if number in names:
         return "단위 " + names[number]
@@ -96,7 +101,7 @@ def input_row(cell):
     return int(digits) if digits else None
 
 
-def assumption_index(ws):
+def assumption_index(ws,language="ko"):
     mapping = {}
     current = None
     if ws is None:
@@ -109,10 +114,11 @@ def assumption_index(ws):
                 current = int(match.group(1))
         if not current:
             continue
-        mapping[("전제사항", row)] = current
+        mapping[(ws.title, row)] = current
         note = ws.cell(row, 10).value
         if isinstance(note, str):
-            found = MONTHLY_NOTE.search(note)
+            found = (re.search(r"monthly inputs?\s*:\s*(.+?)\s+sheet,\s*row\s+(\d+)",note,re.I)
+                     if language=="en" else MONTHLY_NOTE.search(note))
             if found:
                 mapping[(found.group(1).strip(), int(found.group(2)))] = current
     return mapping
@@ -124,11 +130,11 @@ def section_number(item, mapping):
     if row and (sheet, row) in mapping:
         return mapping[(sheet, row)]
     group = str(item.get("group") or "")
-    if sheet == "Sensitivity" or group in ("시나리오", "민감도"):
+    if sheet == "Sensitivity" or group in ("시나리오", "민감도", "Scenario", "Scenarios", "Sensitivity"):
         return 9
-    if group == "단위":
+    if group in ("단위", "Unit", "Reporting unit"):
         return 1
-    if sheet == "금융조건":
+    if sheet in ("금융조건", "Financing terms"):
         return 2
     return None
 
@@ -154,12 +160,27 @@ def input_text(item, cached):
 ACTIVITY_GROUPS = ("사업부 계획", "활동 지표")
 
 
-def group_inputs(meta, cached, layout):
+def group_inputs(meta, cached, layout, language="ko"):
+    en = language == "en"
+    if en:
+        from english_locale import EnglishLocale
+        locale = EnglishLocale({"language":"en", "currency":meta["info"].get("currency","KRW")})
+        physical = locale.sheet_names(["영업계획","활동지표","제거조정"])
+        alias = {locale.text(k):k for k in (*ACTIVITY_GROUPS, "회사별 저장값","제거조정")}
     buckets = defaultdict(list)
     combined = meta.get("info", {}).get("kind") == "combined"
     for item in meta.get("inputs") or []:
         number = section_number(item, layout)
-        name = item["group"] if combined or item["group"] in ACTIVITY_GROUPS else SECTION_NAMES.get(number, "기타 입력")
+        group = item["group"]
+        if en:
+            group = alias.get(group,group)
+            if combined:
+                group = "제거조정" if item["sheet"] == physical["제거조정"] else "회사별 저장값"
+            elif item["sheet"] == physical["영업계획"]:
+                group = "사업부 계획"
+            elif item["sheet"] == physical["활동지표"] and group not in ACTIVITY_GROUPS:
+                group = "활동 지표"
+        name = group if combined or group in ACTIVITY_GROUPS else SECTION_NAMES.get(number, "기타 입력")
         buckets[name].append(item)
     order = [SECTION_NAMES[number] for number in range(1, 10) if SECTION_NAMES[number] in buckets]
     order.extend(name for name in ACTIVITY_GROUPS if name in buckets)
@@ -172,16 +193,16 @@ def group_inputs(meta, cached, layout):
         items = buckets[name]
         shown = [input_text(item, cached) for item in items]
         nodes.append({
-            "id": f"i{index}", "col": 0, "g": "입력 묶음", "k": "in",
-            "t": name, "s": f"{len(items)}개 입력",
+            "id": f"i{index}", "col": 0, "g": caption("입력 묶음",language), "k": "in",
+            "t": caption(name,language), "s": (f"{len(items)} {'input' if len(items)==1 else 'inputs'}" if en else f"{len(items)}개 입력"),
             "cells": "", "items": shown,
-            "d": "이 구역의 칸을 수식에서 직접 참조하는 시트로 이어진다.",
+            "d": caption("이 구역의 칸을 수식에서 직접 참조하는 시트로 이어진다.",language),
             "boxes": [(str(item.get("sheet")), parse_box(item.get("cell"))) for item in items],
         })
     return nodes
 
 
-def sheet_nodes(rows):
+def sheet_nodes(rows,language="ko"):
     nodes = []
     for i, row in enumerate(rows):
         if row.get("role") == "admin":
@@ -191,7 +212,7 @@ def sheet_nodes(rows):
         name = str(row.get("sheet"))
         description = str(row.get("description") or "")
         nodes.append({
-            "id": f"s{i}", "col": stage, "g": role_group(row.get("role")), "k": kind_of(row.get("role"), stage),
+            "id": f"s{i}", "col": stage, "g": caption(role_group(row.get("role")),language), "k": kind_of(row.get("role"), stage),
             "t": name, "s": description,
             "cells": "", "d": description, "sheet": name,
         })
@@ -218,7 +239,7 @@ def edges_for(nodes, formula_edges, formula_text_by_sheet):
             refs = refs_by_sheet[sheet]
             direct = any(rect_hits(rect, box)
                          for source, box in node["boxes"] for rect in refs.get(source, ()))
-            if not direct and node["t"] in ACTIVITY_GROUPS:
+            if not direct and node["t"] in (*ACTIVITY_GROUPS, "Initiatives", "Activity metrics"):
                 local_boxes = [box for source, box in node["boxes"] if source == sheet]
                 direct = bool(local_boxes) and any(
                     same_sheet_input(text, local_boxes) for text in formulas)
@@ -295,22 +316,27 @@ def formula_texts(path):
     return found
 
 
-def guess_rows(path, formula_edges):
+def guess_rows(path, formula_edges, language="ko"):
     book = load_workbook(path, read_only=True, data_only=False)
     names = list(book.sheetnames)
     book.close()
     incoming = defaultdict(set)
     for src, dst, _count in formula_edges:
         incoming[dst].add(src)
+    known = dict(KNOWN)
+    if language == "en":
+        from english_locale import EnglishLocale
+        names_by_key = EnglishLocale({"language":"en","currency":"USD"}).sheet_names(list(KNOWN))
+        known.update({physical:KNOWN[key] for key,physical in names_by_key.items()})
     stage = {}
     role = {}
     for name in names:
-        if name.startswith("실적"):
+        if name.startswith("실적") or language=="en" and name.startswith("Actual"):
             stage[name], role[name] = 0, "actual"
-        elif name.startswith("매출"):
+        elif name.startswith("매출") or language=="en" and re.match(r"(?:Revenue|Rev)\d+",name):
             stage[name], role[name] = 2, "driver"
-        elif name in KNOWN:
-            stage[name], role[name] = KNOWN[name]
+        elif name in known:
+            stage[name], role[name] = known[name]
         else:
             stage[name], role[name] = None, "driver"
     changed = True
@@ -326,47 +352,57 @@ def guess_rows(path, formula_edges):
     for name in names:
         if stage[name] is None:
             stage[name] = 2
-    return [{"sheet": name, "role": role[name], "stage": stage[name], "description": "이름과 수식 방향으로 추정"} for name in names]
+    return [{"sheet": name, "role": role[name], "stage": stage[name], "description": caption("이름과 수식 방향으로 추정",language)} for name in names]
 
 
-def payload_for(path, guess, meta=None):
+def payload_for(path, guess, language=None, meta=None):
     meta = meta if meta is not None else load_meta(path)
+    language = language or meta["info"].get("language", "ko")
+    en = language == "en"
     scanned = scan_formulas(path)
     texts = formula_texts(path)
     if guess or not meta.get("present"):
-        rows = guess_rows(path, scanned["edges"])
+        rows = guess_rows(path, scanned["edges"],language)
         inputs = []
-        title = Path(path).stem + " 모델 구조도"
-        subtitle = "모델정보 없이 시트 이름과 수식 방향으로 배치"
+        title = Path(path).stem + (" model map" if en else " 모델 구조도")
+        subtitle = "Estimated from worksheet names and formula dependencies." if en else "모델정보 없이 시트 이름과 수식 방향으로 배치"
     else:
         rows = meta["sheets"]
         inputs = meta["inputs"]
         company = meta["info"].get("company") or Path(path).stem
-        title = str(company) + " 사업계획 모델 구조도"
-        subtitle = f"{Path(path).name} · {unit_label(meta['info'].get('unit'))} · 실적 마감 {meta['info'].get('last_actual')} · 값은 저장 캐시"
+        title = str(company) + (" business plan model map" if en else " 사업계획 모델 구조도")
+        info = meta["info"]
+        currency = info.get("currency","KRW")
+        if en:
+            unit = english_unit(info.get("unit"), currency)
+            subtitle = f"{Path(path).name} · {unit} · Actuals through {info.get('last_actual')} · Saved workbook values"
+        else:
+            unit = unit_label(info.get("unit"), currency)
+            subtitle = f"{Path(path).name} · {unit} · 실적 마감 {info.get('last_actual')} · 값은 저장 캐시"
     book = load_workbook(path, data_only=True, read_only=False)
     try:
         sheets = {ws.title: ws for ws in book.worksheets}
-        nodes = group_inputs({"inputs": inputs, "info": meta["info"]}, sheets, assumption_index(sheets.get("전제사항")))
+        nodes = group_inputs({"inputs": inputs, "info": meta["info"]}, sheets, assumption_index(sheets.get("Assumptions" if en else "전제사항"),language),language)
     finally:
         book.close()
-    nodes.extend(sheet_nodes(rows))
+    nodes.extend(sheet_nodes(rows,language))
     edges = edges_for(nodes, scanned["edges"], texts)
-    note_common_unit(nodes, edges)
+    note_common_unit(nodes, edges, language)
     public = []
     for node in nodes:
         public.append({k: v for k, v in node.items() if k not in ("boxes", "sheet") and v not in ("", [], None)})
-    return {"title": title, "subtitle": subtitle, "cols": COLS, "nodes": public, "edges": edges, "_nodes": nodes}
+    cols = [{**col,"t":caption(col["t"],language),"s":caption(col["s"],language)} for col in COLS] if en else COLS
+    return {"title": title, "subtitle": subtitle, "cols": cols, "nodes": public, "edges": edges, "_nodes": nodes}
 
 
-def note_common_unit(nodes, edges):
+def note_common_unit(nodes, edges, language="ko"):
     sheets = {node["id"]: node.get("sheet") or "" for node in nodes}
     for node in nodes:
-        if node.get("t") != "기준":
+        if node.get("t") != caption("기준",language):
             continue
         targets = [sheets.get(edge[1], "") for edge in edges if edge[0] == node["id"]]
-        if targets and set(targets) <= {"검증"}:
-            node["d"] = "단위는 전 시트 공통이다. 단위 칸은 한 칸 참조라 연결에서 빠지고, 이 묶음에 남은 연결은 검증이다."
+        if targets and set(targets) <= {caption("검증",language)}:
+            node["d"] = caption("단위는 전 시트 공통이다. 단위 칸은 한 칸 참조라 연결에서 빠지고, 이 묶음에 남은 연결은 검증이다.",language)
 
 
 def main():
@@ -374,6 +410,7 @@ def main():
     parser.add_argument("workbook", type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--guess", action="store_true")
+    parser.add_argument("--language",choices=("ko","en"),help="Map language for workbooks without model metadata.")
     parser.add_argument("--spec", type=Path)
     args = parser.parse_args()
     if not args.workbook.exists():
@@ -383,14 +420,20 @@ def main():
     if not meta.get("present") and not args.guess:
         say("FAIL model info missing")
         return 2
-    built = payload_for(args.workbook, args.guess, meta)
+    language = meta["info"].get("language") or args.language or "ko"
+    built = payload_for(args.workbook, args.guess, language, meta)
     if model_is_stale(meta, args.spec):
-        built["subtitle"] = built.get("subtitle", "") + " · 낡은 모델"
+        built["subtitle"] = built.get("subtitle", "") + (" · Source model is out of date" if language=="en" else " · 낡은 모델")
         say("WARN stale model")
     data = {k: v for k, v in built.items() if not k.startswith("_")}
     raw = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
-    html = TEMPLATE.read_text(encoding="utf-8").replace("__TITLE__", data["title"]).replace("__PAYLOAD__", raw)
-    if "http://" in html or "https://" in html:
+    template = TEMPLATE.read_text(encoding="utf-8")
+    if language == "en":
+        template = translate_template(template)
+    html = template.replace("__TITLE__", escape(data["title"])).replace("__PAYLOAD__", raw)
+    # Source captions are inert JSON rendered through textContent. A URL in a
+    # supplied note is legitimate and does not add an external HTML dependency.
+    if "http://" in template or "https://" in template:
         say("FAIL external link in html")
         return 1
     write_text(args.out, html)

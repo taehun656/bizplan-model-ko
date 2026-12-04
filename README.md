@@ -10,7 +10,7 @@
 
 ## 코드와 절차는 공개되어 있습니다
 
-작업 절차(`bizplan-model/SKILL.md`), 엔진 스크립트(`bizplan-model/scripts`), 세법 기준(`bizplan-model/references/tax_rules_kr.md`)이 이 저장소에 모두 있습니다. 포크해서 추정 방식, 시트, 검증을 회사에 맞게 고쳐 쓸 수 있습니다.
+작업 절차(`bizplan-model/SKILL.md`), 엔진 스크립트(`bizplan-model/scripts`), 세법 기준(`bizplan-model/references/ko/tax_rules_kr.md`)이 이 저장소에 모두 있습니다. 포크해서 추정 방식, 시트, 검증을 회사에 맞게 고쳐 쓸 수 있습니다.
 
 이용 조건은 일반적인 오픈소스 라이선스가 아닙니다. 짧은 설명은 맨 아래 [이용 조건](#이용-조건)에 있고, 전문은 [`LICENSE.md`](bizplan-model/LICENSE.md)에 있습니다.
 
@@ -186,7 +186,7 @@ AI는 원자료를 정리하고 추정 방식을 설계하며, 검증 결과와 
 ## 필요한 환경
 
 - Windows PC, Microsoft Excel(데스크톱 설치본)
-- Python 3.10 이상, 패키지 두 개: `pip install pywin32 openpyxl`
+- Python 3.10 이상, 패키지 두 개: `pip install pywin32 openpyxl`. 영어 모델을 만들 때는 `pip install lxml oletools`도 설치합니다
 - Claude Code. 파일을 읽고 명령을 실행할 수 있는 다른 AI 코딩 도구에서도 쓸 수 있습니다. 그때는 "복사한 폴더의 `SKILL.md`를 읽고 절차대로 진행해 줘"라고 하면 됩니다.
 
 ## 설치와 사용
@@ -204,7 +204,7 @@ AI는 원자료를 정리하고 추정 방식을 설계하며, 검증 결과와 
 
 - 계획 수립을 돕는 도구입니다. 세무·회계 자문이 아니며, 결과는 직접 검토하셔야 합니다.
 - 스크립트는 인터넷에 접속하지 않고 PC 안에서만 동작합니다. 다만 자료를 읽는 것은 사용하는 AI 도구이므로, 회사가 재무 자료 처리를 승인한 도구에서만 쓰십시오.
-- 법인세는 대한민국 법인세법·지방세법 기준(2026년 11월 확인)으로 계산합니다. 세법이 바뀌면 `bizplan-model/references/tax_rules_kr.md`의 세율표를 확인하십시오.
+- 법인세는 대한민국 법인세법·지방세법 기준(2026년 11월 확인)으로 계산합니다. 세법이 바뀌면 `bizplan-model/references/ko/tax_rules_kr.md`의 세율표를 확인하십시오.
 
 ## 개선 의견 환영
 

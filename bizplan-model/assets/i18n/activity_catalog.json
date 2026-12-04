@@ -1,0 +1,12 @@
+{
+  "exact": {
+    "시나리오별 활동량 배수": "Activity multiplier by scenario",
+    "시나리오별 활동당 수량 배수": "Units per activity multiplier by scenario",
+    "시나리오별 단위 보조 배수": "Subsidy per unit multiplier by scenario",
+    "입력 검증 · 활동 지표": "Input checks · Activity metrics",
+    "1. 시트 구분과 탭 색": "1. Worksheet roles and tab colors",
+    "매출 · EBITDA · 영업이익\n#FF6600 · #A6A6A6 · #000000": "Revenue · EBITDA · Operating profit\n#FF6600 · #A6A6A6 · #000000"
+  },
+  "patterns": {},
+  "terms": {}
+}

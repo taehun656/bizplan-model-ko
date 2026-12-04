@@ -70,12 +70,14 @@ def _rich_runs(item):
             for run in item.findall("{*}r") if child(run, "t") is not None]
 
 
-def inspect_fonts(path):
+def inspect_fonts(path, language="ko"):
     """Return per-sheet font groups with role and location for every warning."""
     groups = {}
     def add(sheet, location, role, face, source):
-        issue = "지정 글꼴 밖" if face not in ALLOWED_FONTS else ""
-        if role == "Normal" and face != FONT:
+        allowed = {"Arial"} if language == "en" else ALLOWED_FONTS
+        expected_normal = "Arial" if language == "en" else FONT
+        issue = "지정 글꼴 밖" if face not in allowed else ""
+        if role == "Normal" and face != expected_normal:
             issue = "Normal 글꼴"
         key = sheet, role, face, source, issue
         if key not in groups:
@@ -89,6 +91,14 @@ def inspect_fonts(path):
         themes = _themes(z)
         styles = ET.fromstring(z.read("xl/styles.xml")) if "xl/styles.xml" in z.namelist() else ET.Element("styles")
         normal, style_fonts = _style_fonts(styles)
+        if language == "en":
+            # Stored font definitions also affect newly entered data and copied cells.
+            for index, font in enumerate(child(styles, "fonts") or []):
+                face = child(font, "name")
+                if face is not None and face.get("val"):
+                    add("Workbook", f"font {index}", "Workbook fonts", face.get("val"), "styles.xml")
+            for (family, script), face in themes.items():
+                add("Workbook", f"{family}/{script}", "Theme fonts", face, "theme.xml")
         for face, source in _cell_faces(normal, None, themes):
             add("통합문서", "Normal", "Normal", face, source)
         diffs = list(child(styles,"dxfs") or [])
@@ -170,7 +180,14 @@ def inspect_fonts(path):
     return list(groups.values())
 
 
-def font_warnings_for(rows):
+def font_warnings_for(rows, language="ko"):
+    if language == "en":
+        def english_warning(row):
+            sheet = "Workbook" if row["purpose"] == "Normal" else row["sheet"]
+            location = row["locations"][0].replace("조건부 서식", "conditional formatting")
+            face = row["font"].replace("테마 글꼴 확인 불가", "unresolved theme typeface")
+            return f"Typeface outside the English Arial standard at {sheet}!{location}: {face} ({row['count']} locations)"
+        return [english_warning(row) for row in rows if row["issue"]]
     return [f"글꼴 검사 {r['issue']} · {r['sheet']}!{r['locations'][0]} · "
             f"{r['purpose']} · {r['font']} ({r['source']}, {r['count']}곳)"
             for r in rows if r["issue"]]

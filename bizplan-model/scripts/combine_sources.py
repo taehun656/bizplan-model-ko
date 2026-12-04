@@ -1,6 +1,6 @@
 """Read the individual workbook contract and capture labelled rows in every case."""
 from contextlib import contextmanager
-from collections import Counter
+from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
 from hashlib import sha256
@@ -10,8 +10,9 @@ from tempfile import TemporaryDirectory
 from openpyxl import load_workbook
 from openpyxl.utils.datetime import from_excel
 
-from build_model import com_call, method, private_excel, timeline
-from workbook_scan import load_meta
+from build_model import com_call, method, private_excel, ref, timeline
+from workbook_scan import load_meta, records, table
+from combine_contract import CANONICAL_LINES, CANONICAL_SHEETS, DETAIL_SHEETS, LINE_IDS, SHEET_IDS, unique_details
 from excel_retry import cleanup_excel
 
 IS = ("매출", "매출원가", "매출총이익", "판매관리비", "영업이익", "영업외수익", "영업외비용",
@@ -106,6 +107,17 @@ class Source:
         return self.meta["info"]
 
     @property
+    def language(self):
+        return self.info.get("language", "ko")
+
+    @property
+    def currency(self):
+        return self.info.get("currency", "KRW")
+
+    def sheet(self, name):
+        return self.meta.get("source_sheet_names", {}).get(name, name)
+
+    @property
     def company(self):
         return self.info["company"]
 
@@ -130,17 +142,80 @@ def operating_lines(ws, title):
         caption=next((cell.value for cell in line if cell.value is not None),None)
         if caption is None: break
         items.append((str(caption),line[0].row))
-    counts=Counter(label for label,_ in items)
-    taken=set(counts)
-    occurrences=Counter()
-    for label,row in items:
-        key=label
-        if counts[label]>1:
-            while key in taken:
-                occurrences[label]+=1
-                key=f"{label} ({occurrences[label]})"
-            taken.add(key)
-        yield key,row
+    yield from unique_details(items)
+
+
+def source_groups(has_bs):
+    groups = {"IS": IS + TAX, "CF": CF, "재원조달": FUND + (SOURCE_DSCR,), "투자비": INV}
+    if has_bs:
+        groups["BS"] = BS
+    return groups
+
+
+def add_english_statement_rows(m):
+    """Write the row contract while the engine still holds canonical statement names."""
+    from openpyxl.utils import get_column_letter
+    from openpyxl.utils.cell import range_boundaries
+    case_sheet, case_addr = m.names["SN_CaseNos"]
+    first, case_row, last, _ = range_boundaries(case_addr)
+    m.named("SN_CaseNames",case_sheet,f"${get_column_letter(first)}${case_row+1}:${get_column_letter(last)}${case_row+1}")
+    display_tax = m.spec["tax"].get("regime", "flat")
+    rows = []
+    for sheet, captions in source_groups(m.bs).items():
+        labels = defaultdict(list)
+        for (row, col), value in m.grid[sheet].items():
+            if 2 <= col <= 6 and isinstance(value, str) and value.startswith("'"):
+                labels[value[1:]].append((col, row))
+        for label in captions:
+            matches = sorted(labels.get(label, ()))
+            if sheet == "IS" and label in TAX and display_tax == "flat":
+                tax_key = dict(zip(TAX, ("tax_base", "tax_base_change", "national_gross", "local_tax", "nol_close")))[label]
+                row = m.tax_rows.get(tax_key)
+                if row is None:
+                    continue
+            elif not matches or (len(matches) > 1 and matches[0][0] == matches[1][0]):
+                raise ValueError(f"Source row cannot be identified: {sheet} / {LINE_IDS[label]}")
+            else:
+                row = matches[0][1]
+            rows.append([SHEET_IDS[sheet], LINE_IDS[label], sheet, row, ""])
+    for sheet, section, first in (("운영수입", "revenue_lines", 12), ("운영비용", "cost_lines", 14)):
+        for i, line in enumerate(m.spec[section]):
+            rows.append([SHEET_IDS[sheet], line["id"], sheet, first+i, line["label"]])
+    header = ["group_id", "line_id", "sheet", "row", "user_label"]
+    start = max(r for r, _ in m.grid["모델정보"]) + 3
+    m.table("모델정보", start, 1, [header, *rows])
+    for meta_row, (_,_,sheet,source_row,user_label) in enumerate(rows,start+1):
+        # Excel updates a direct reference when a user inserts statement rows.
+        m.cell("모델정보",meta_row,4,f"=ROW({ref(sheet)}!B{source_row})")
+        if user_label:
+            m.source_cells.add(("모델정보",meta_row,5))
+    m.named("META_StatementRows", "모델정보", f"$A${start}:${get_column_letter(len(header))}${start+len(rows)}")
+
+
+def read_statement_rows(wb):
+    named = wb.defined_names["META_StatementRows"]
+    manifest = records(table(wb, named.attr_text))
+    rows, sheets, details = {}, {}, defaultdict(list)
+    for item in manifest:
+        group = CANONICAL_SHEETS[item["group_id"]]
+        sheet = str(item["sheet"])
+        if not isinstance(item["row"], (float,int)) or item["row"] != int(item["row"]):
+            raise ValueError(f"Invalid or uncalculated statement row: {sheet}/{item['line_id']}")
+        row = int(item["row"])
+        if sheet not in wb.sheetnames or row < 1 or row > wb[sheet].max_row:
+            raise ValueError(f"Invalid statement row reference: {sheet}!{row}")
+        if sheets.setdefault(group, sheet) != sheet:
+            raise ValueError(f"Inconsistent source sheet for {item['group_id']}")
+        if group in DETAIL_SHEETS:
+            details[group].append((str(item["user_label"]),row))
+        else:
+            key = (group,CANONICAL_LINES[item["line_id"]])
+            if key in rows:
+                raise ValueError(f"Duplicate statement row ID: {item['group_id']}/{item['line_id']}")
+            rows[key] = row
+    for group, items in details.items():
+        rows.update({(group,label):row for label,row in unique_details(items)})
+    return rows, sheets
 
 
 def inspect_source(path):
@@ -152,12 +227,24 @@ def inspect_source(path):
                 "first_month_col", "last_month_col")
     if not meta["present"] or any(k not in info for k in required) or info.get("kind") == "combined":
         raise ValueError(f"{path.name}: META_Info가 있는 법인별 사업계획 모델이 필요합니다.")
+    if info.get("language") == "en" and not info.get("currency"):
+        raise ValueError(f"{path.name}: English source metadata must include its reporting currency.")
     wb = load_workbook(path, data_only=True)
     try:
         sens, addr = next(wb.defined_names["SN_CaseNos"].destinations)
         identifiers = wb[sens][addr]
-        label_row = labelled(wb[sens], "케이스명")
-        cases = tuple((c.value, wb[sens].cell(label_row, c.column).value) for c in identifiers[0])
+        if "SN_CaseNames" in wb.defined_names:
+            names = table(wb, wb.defined_names["SN_CaseNames"].attr_text)[0]
+        elif info.get("language") == "en":
+            # The case-name row follows the named case-number range in earlier
+            # English workbooks built without a separate SN_CaseNames range.
+            names = [wb[sens].cell(c.row+1,c.column).value for c in identifiers[0]]
+        else:
+            label_row = labelled(wb[sens], "케이스명")
+            names = [wb[sens].cell(label_row, c.column).value for c in identifiers[0]]
+        if len(names) != len(identifiers[0]):
+            raise ValueError("The scenario number and name ranges must have the same width.")
+        cases = tuple(zip((c.value for c in identifiers[0]), names))
         if (cases[:3] != ((1,"Base"),(2,"Up"),(3,"Down")) or
                 any(n != i or not isinstance(label,str) or not label for i,(n,label) in enumerate(cases,1))):
             raise ValueError(f"{path.name}: Base, Up, Down부터 시작하는 케이스 번호·이름을 확인하세요.")
@@ -167,17 +254,27 @@ def inspect_source(path):
         months = timeline(info["first_month"], info["plan_end"])
         if len(months) != end-start+1:
             raise ValueError("META_Info 월 열 수와 월 범위가 다릅니다.")
-        rows = {}
-        groups = {"IS": IS + TAX, "CF": CF, "재원조달": FUND + (SOURCE_DSCR,), "투자비": INV}
-        if "BS" in wb.sheetnames:
-            groups["BS"] = BS
-        for sheet, captions in groups.items():
-            for caption in captions:
-                rows[sheet,caption] = labelled(wb[sheet], caption)
-        for sheet, title in (("운영수입","매출 라인별 금액"),("운영비용","비용 라인별 금액")):
-            for label,row in operating_lines(wb[sheet],title):
-                rows[sheet,label] = row
-        for sheet in {s for s, _ in rows}:
+        if "META_StatementRows" in wb.defined_names:
+            rows, sheet_names = read_statement_rows(wb)
+            meta["source_sheet_names"] = sheet_names
+            for sheet, captions in source_groups("BS" in wb.sheetnames).items():
+                required = (label for label in captions if label not in TAX or info.get("tax_regime","kr") == "kr")
+                absent = [LINE_IDS[k] for k in required if (sheet,k) not in rows]
+                if absent:
+                    raise ValueError(f"Incomplete {SHEET_IDS[sheet]} statement manifest: {', '.join(absent)}")
+        else:
+            if info.get("language") == "en":
+                raise ValueError("English source lacks META_StatementRows. Rebuild the source workbook.")
+            rows, sheet_names = {}, {}
+            for sheet, captions in source_groups("BS" in wb.sheetnames).items():
+                for caption in captions:
+                    if sheet == "IS" and caption in TAX and info.get("tax_regime") == "flat":
+                        continue
+                    rows[sheet,caption] = labelled(wb[sheet], caption)
+            for sheet, title in (("운영수입","매출 라인별 금액"),("운영비용","비용 라인별 금액")):
+                for label,row in operating_lines(wb[sheet],title):
+                    rows[sheet,label] = row
+        for sheet in {sheet_names.get(s,s) for s, _ in rows}:
             axis = next((row for row in wb[sheet].iter_rows(min_col=start,max_col=end)
                          if isinstance(row[0].value,datetime)), ())
             if [c.value.strftime("%Y-%m") if isinstance(c.value,datetime) else None for c in axis] != months:
@@ -189,20 +286,27 @@ def inspect_source(path):
     return Source(path,meta,cases,rows,fingerprint)
 
 
-def align_sources(sources, mode):
+def align_sources(sources, mode, language=None):
+    en = (language or (sources[0].language if sources else "ko")) == "en"
     if len(sources)<2 or len({s.company.casefold() for s in sources}) != len(sources):
-        raise ValueError("서로 다른 회사의 원본 모델을 2개 이상 지정하세요.")
+        raise ValueError("Provide at least two distinct source companies." if en else "서로 다른 회사의 원본 모델을 2개 이상 지정하세요.")
     fields = [("표시 단위", lambda s:s.info["unit"]), ("실적 마감 월",lambda s:s.info["last_actual"]),
               ("케이스 번호·이름",lambda s:s.cases)]
+    if len({src.currency for src in sources}) != 1:
+        desc = ", ".join(f"{src.company} ({src.currency})" for src in sources)
+        raise ValueError(("Different source currencies. Rebuild the inputs in a common reporting currency: " if en
+                          else "원본 통화가 다릅니다. 같은 통화로 환산한 후 다시 빌드하세요: ") + desc)
+    if en:
+        fields = [("reporting unit", fields[0][1]), ("last actual month", fields[1][1]), ("scenario IDs and names", fields[2][1])]
     if mode != "intersect":
-        fields.append(("월 범위 (--align intersect로 교집합 선택)",lambda s:(s.info["first_month"],s.info["plan_end"])))
-    errors = [label+" 불일치 | "+" / ".join(f"{s.company} {get(s)}" for s in sources)
+        fields.append(("month range (use --align intersect for overlap)" if en else "월 범위 (--align intersect로 교집합 선택)",lambda s:(s.info["first_month"],s.info["plan_end"])))
+    errors = [label+(" mismatch | " if en else " 불일치 | ")+" / ".join(f"{s.company} {get(s)}" for s in sources)
               for label,get in fields if any(get(s)!=get(sources[0]) for s in sources[1:])]
     if errors:
         raise ValueError("\n".join(errors))
     months = timeline(max(s.info["first_month"] for s in sources), min(s.info["plan_end"] for s in sources))
     if not months or sources[0].info["last_actual"] not in months:
-        raise ValueError("실적 마감 월을 포함하는 공통 월 범위가 없습니다.")
+        raise ValueError("The common period must include the last actual month." if en else "실적 마감 월을 포함하는 공통 월 범위가 없습니다.")
     return months
 
 
@@ -220,7 +324,7 @@ def capture(app, src, months):
                 values = {}
                 for sheet in dict.fromkeys(sh for sh,label in src.rows):
                     by_row = [(key,r) for key,r in src.rows.items() if key[0]==sheet]
-                    ws = com_call(lambda: wb.Worksheets(sheet))
+                    ws = com_call(lambda: wb.Worksheets(src.sheet(sheet)))
                     block = com_call(lambda: ws.Range(ws.Cells(1,start), ws.Cells(max(r for _,r in by_row),start+len(months)-1)).Value2)
                     for key,r in by_row:
                         series = tuple(None if v=="" else v for v in block[r-1])

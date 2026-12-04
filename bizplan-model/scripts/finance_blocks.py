@@ -150,7 +150,7 @@ def _source_rows(m):
 
 def _facilities(m, finance):
     sources = finance.get("facilities") or m.data.get("debt", [])
-    installments = m.data.get("debt_schedule") or finance.get("schedule", [])
+    installments = finance.get("schedule") or m.data.get("debt_schedule", [])
     facilities, repayments = {}, defaultdict(lambda: defaultdict(float))
     cutoff = m.months[m.last]
     for item in sources:
@@ -168,7 +168,7 @@ def _facilities(m, finance):
         rate = _number(item.get("rate"), f"{key} 연이율", 0)
         if balance and maturity and maturity <= cutoff:
             raise ValueError(f"{key}: 실적 마감일 이전 만기의 미상환 잔액을 확인하세요.")
-        facilities[key] = (typ, balance, rate, maturity, item.get("lender") or "", item.get("at_maturity"))
+        facilities[key] = (typ, balance, rate, maturity, item.get("lender") or "", item.get("at_maturity"), item.get("draws"))
     for item in installments:
         key = str(item["facility"]).strip()
         if key not in facilities:
@@ -178,9 +178,10 @@ def _facilities(m, finance):
         if amount and facilities[key][3] and t > facilities[key][3]:
             raise ValueError(f"{key}: 만기 후 상환 스케줄 ({t})")
         repayments[key][t] += amount
-    for key, (_, balance, _, _, _, _) in facilities.items():
-        if sum(amount for t, amount in repayments[key].items() if t > cutoff) > balance + .5:
-            raise ValueError(f"{key}: 계획 상환 합계가 실적 마감 잔액을 초과합니다.")
+    for key, (_, balance, _, _, _, _, draws) in facilities.items():
+        projected = sum(amount for t, amount in repayments[key].items() if cutoff < t <= m.months[-1])
+        if projected > balance + sum((draws or {}).values()) + .5:
+            raise ValueError(f"{key}: 계획 상환 합계가 마감 잔액과 계획 인출 합계를 초과합니다.")
     return facilities, repayments
 
 
@@ -291,7 +292,14 @@ def build_finance(m):
         year, month = map(int, t.split("-"))
         return f"{year + 1:04d}-{month:02d}"
 
-    for n, (key, (typ, balance, rate, maturity, lender, policy)) in enumerate(facilities.items()):
+    has_draws = any(facility[-1] is not None for facility in facilities.values())
+    draw_first = 30 + len(facilities)
+    draw_rows = []
+    if has_draws:
+        m.section(terms, draw_first-1, "약정별 월별 계획 인출 (원)")
+        m.named("Facility_PlannedDraws", terms,
+                f"${m.col(last+1)}${draw_first}:${m.col(len(months)-1)}${draw_first+len(facilities)-1}")
+    for n, (key, (typ, balance, rate, maturity, lender, policy, draws)) in enumerate(facilities.items()):
         src, base, tr = 12+3*n, 42+7*n, 28+n
         sh = "실적_차입"
         label = f"{key} / {lender} / {typ} / 만기 {maturity or '미지정'}"
@@ -315,13 +323,27 @@ def build_finance(m):
             m.cell(terms, tr, 10 + len(months) + j, f"=SUM({first_col}{tr}:{last_col}{tr})")
         m.cell(terms, tr, 8, f"={m.col(len(months) + len(m.years) - 1)}{tr}")
         forecast(funding, base, key+" / 기초", lambda i,t,c,p: f"'{sh}'!{p}{src}/Unit" if i==last+1 else f"{p}{base+3}", "last")
-        forecast(funding, base+1, key+" / 약정 상환", lambda i,t,c,p: f"MIN({c}{base},'{terms}'!{c}{tr})")
+        if has_draws:
+            draw_row = draw_first + n
+            label = key + " / 계획 인출 (원)"
+            eligible = [i for i,t in enumerate(months) if i > last and (not maturity or t <= maturity)]
+            amounts = draws or {}
+            m.row(terms, draw_row, label, [amounts.get(t, 0) if i in eligible else None
+                                            for i,t in enumerate(months)], kind="input")
+            if eligible:
+                address = f"{m.col(eligible[0])}{draw_row}:{m.col(eligible[-1])}{draw_row}"
+                m.register(terms, address, label, terms, "월별 인출액. 이자는 다음 달부터 적용합니다.")
+            forecast(funding, base+6, key+" / 계획 인출", lambda i,t,c,p: f"'{terms}'!{c}{draw_row}/Unit")
+            draw_rows.append(base+6)
+        def available(c):
+            return f"{c}{base}+{c}{base+6}" if has_draws else f"{c}{base}"
+        forecast(funding, base+1, key+" / 약정 상환", lambda i,t,c,p: f"MIN({available(c)},'{terms}'!{c}{tr})")
         override = f"'{terms}'!$I${tr}"
         maturity_policy = f"IF({override}=-1,'{terms}'!$G$23,{override})"
         forecast(funding, base+2, key+" / 만기 잔액 상환", lambda i,t,c,p:
-                 f"IF({maturity_policy}=0,{c}{base}-{c}{base+1},0)" if t==maturity else "0")
+                 f"IF({maturity_policy}=0,{available(c)}-{c}{base+1},0)" if t==maturity else "0")
         row(funding, base+3, key+" / 기말", lambda i,t,c,p: f"'{sh}'!{c}{src}/Unit" if i==last else (
-            f"{c}{base}-{c}{base+1}-{c}{base+2}" if i>last else None), "last")
+            f"{available(c)}-{c}{base+1}-{c}{base+2}" if i>last else None), "last")
         forecast(funding, base+4, key+" / 이자", lambda i,t,c,p: f"{c}{base}*'{terms}'!$G${tr}/12")
         forecast(funding, base+5, key+" / 유동성 분류", lambda i,t,c,p: f"{c}{base+3}" if typ=="revolver" or (maturity and maturity<=next_year(t))
                  else f"MIN({c}{base+3},'{sh}'!{c}{src+2}/Unit)", "last")
@@ -392,19 +414,26 @@ def build_finance(m):
         f"{c}{isr['interest']}+{c}{nonop['other_expense_monthly']}")
     row(income, isr["pretax"], "세전이익", lambda i,t,c,p:
         f"{c}{isr['op']}+{c}{isr['nonop_income']}-{c}{isr['nonop_expense']}")
-    build_tax_accrual(m, row, check, isr, cursor+20)
-    build_tax_cash(m, row, forecast, check, isr)
+    if m.spec["tax"].get("regime") == "flat":
+        from tax_flat import build_flat_tax
+        build_flat_tax(m, row, forecast, check, isr, cursor+20)
+    else:
+        build_tax_accrual(m, row, check, isr, cursor+20)
+        build_tax_cash(m, row, forecast, check, isr)
     if "rural_tax" in m.tax_rows:
         # Historical tax expense is reported as one line in the source P&L.
         m.tax_rows["rural_expense"] = cursor
         forecast(income, cursor, "법인세비용 중 당월 농어촌특별세 (추정)", lambda i,t,c,p: f"'CF'!{c}37")
     cash_items = build_cash_items(m, row, forecast, observed)
     forecast(funding, 11, "약정 상환 및 만기 상환", lambda i,t,c,p: total(c,principal+balloons))
+    if has_draws:
+        forecast(funding, 20, "약정 계획 인출 합계", lambda i,t,c,p: total(c,draw_rows))
     row(funding, 12, "기존 약정 기말 잔액", lambda i,t,c,p: total(c,ends) if i>=last else None, "last")
     forecast(funding, 13, "총 이자비용 (기초 잔액 기준)", lambda i,t,c,p:
              f"{total(c,interest)}+{p}18*'{terms}'!$G$16/12+{p}9*'{terms}'!$G$15/12")
     forecast(funding, 14, "추가 조달 전 현금", lambda i,t,c,p: add_terms(
-             f"'{cash}'!{c}12+'{cash}'!{c}13+'{cash}'!{c}14-{c}11", c, cash_items["financing"], "'CF'!"), "last")
+             f"'{cash}'!{c}12+'{cash}'!{c}13+'{cash}'!{c}14-{c}11" + (f"+{c}20" if has_draws else ""),
+             c, cash_items["financing"], "'CF'!"), "last")
     forecast(funding, 15, "최소 현금 대비 부족액", lambda i,t,c,p: f"MAX(0,'{terms}'!$G$12/Unit-{c}14)", "max")
     forecast(funding, 16, "한도대출 추가 인출", lambda i,t,c,p: f"IF('{terms}'!$G$22=1,MIN({c}15,MAX(0,'{terms}'!$G$13/Unit-{c}21-{p}18)),0)")
     forecast(funding, 17, "추가 인출분 잉여현금 상환", lambda i,t,c,p:
@@ -417,12 +446,13 @@ def build_finance(m):
     row(funding, 9, "신규 조달 필요액 누적 잔액", lambda i,t,c,p:
         "0" if i == last else (f"{p}9+{c}19" if i > last else None), "last")
     row(funding, 21, "기존 한도 약정 사용 잔액", lambda i,t,c,p: total(c,revolvers) if i>=last else None, "last")
-    # Optional debt file. Carry recognized opening BS debt at its historical
-    # classification when there are no facility terms; no invented amortization.
+    # A future, zero-opening facility does not supply terms for existing BS debt.
+    carry_opening_debt = not facilities or (
+        has_draws and not m.data.get("debt") and all(f[1] == 0 for f in facilities.values()))
     row(funding, 22, "상환 조건 미제공 유동 차입금", lambda i,t,c,p: (
-        f"'실적_BS'!{c}15" if m.bs and not facilities and t in observed else (f"{p}22" if i>last else None)), "last")
+        f"'실적_BS'!{c}15" if m.bs and carry_opening_debt and t in observed else (f"{p}22" if i>last else None)), "last")
     row(funding, 23, "상환 조건 미제공 비유동 차입금", lambda i,t,c,p: (
-        f"'실적_BS'!{c}17" if m.bs and not facilities and t in observed else (f"{p}23" if i>last else None)), "last")
+        f"'실적_BS'!{c}17" if m.bs and carry_opening_debt and t in observed else (f"{p}23" if i>last else None)), "last")
     row(funding, 8, "기말 차입금", lambda i,t,c,p: (f"'실적_BS'!{c}15+'실적_BS'!{c}17" if t in observed and m.bs
         else (f"{c}12" if i==last else None)) if i<=last else f"SUM({c}12,{c}18,{c}9,{c}22,{c}23)", "last")
     forecast(funding, 24, "유동 차입금 (신규 조달은 단기 가정)", lambda i,t,c,p:
@@ -516,7 +546,8 @@ def build_finance(m):
              f"'IS'!{c}{isr['net']}+'IS'!{c}{isr['dep']}+{c}23+{c}24+{c}34-{c}33", c, cash_items["operating"]))
     forecast(cash,14,"투자현금흐름",lambda i,t,c,p:add_terms(f"-'투자비'!{c}8", c, cash_items["investing"]))
     forecast(cash,15,"재무현금흐름",lambda i,t,c,p:add_terms(
-             f"'재원조달'!{c}16-'재원조달'!{c}17+'재원조달'!{c}19-'재원조달'!{c}11", c, cash_items["financing"]))
+             f"'재원조달'!{c}16-'재원조달'!{c}17+'재원조달'!{c}19-'재원조달'!{c}11"
+             + (f"+'재원조달'!{c}20" if has_draws else ""), c, cash_items["financing"]))
     row(cash,16,"현금 증감 (실적은 BS 잔액 차이)",lambda i,t,c,p:f"SUM({c}13:{c}15)" if i>last else (
         f"{c}8-{p}8" if m.bs and i>0 and t in observed and months[i-1] in observed else None))
 
@@ -561,7 +592,7 @@ def build_finance(m):
               f"ABS('BS'!{c}8-'BS'!{c}11)" if i>last or t in observed else None)
         check(121, "실적 BS 5개 구분 원천 대사", lambda i,t,c,p: "+".join(
               f"ABS('BS'!{c}{12+k}-{c}{109+k}/Unit)" for k in range(5)) if t in observed else None)
-        if facilities:
+        if facilities and not carry_opening_debt:
             check(122, "약정 기초 잔액과 BS 차입금 대사", lambda i,t,c,p:
                   f"ABS('재원조달'!{c}12-'재원조달'!{c}8)" if i==last else None)
         check(123, "기초 현금 가정과 BS 대사", lambda i,t,c,p:
